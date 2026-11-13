@@ -1,9 +1,15 @@
+import { ApiError, requestJson, SESSION_EXPIRED_EVENT, advanceSessionEpoch, isCancelled, getSessionEpoch } from './api';
+import {useRequestScope} from './hooks/useRequestScope';
+import {sameBookingValue} from '../../shared/booking-values.mjs';
+import { UnsavedChangesProvider, useNavigationGuard, useUnsavedChanges } from './components/UnsavedChanges';
+import { formatBusinessTimestamp, formatBusinessDate, formatBusinessTime } from '../../shared/date-time.mjs';
 import { ExecutiveScheduling, ApprovalControls } from './components/ExecutiveScheduling';
+import {AppointmentFollowUpPanel,FollowUpBadge,FollowUpNotice,NoShowModal} from './components/AppointmentFollowUp';
 import { ScheduleView } from './components/ScheduleView';
 import { useExecutiveSchedules } from './hooks/useExecutiveSchedules';
 import { useBusinessDate } from './hooks/useBusinessDate';
 import { useCurrentTime } from './hooks/useCurrentTime';
-import { businessDate, canCompleteAppointment, requiresAppointmentApproval, slotAvailability } from '../../shared/appointment-rules.mjs';
+import { businessDate, isUpcomingAppointment, compareAppointmentStarts, canCompleteAppointment, canMarkNoShow, appointmentFollowUp, isClosedAppointment, requiresAppointmentApproval, slotAvailability } from '../../shared/appointment-rules.mjs';
 import { STATIC_PREVIEW, previewData } from './preview-data';
 import { NotificationBell, type NotificationData, type NotificationBellProps } from './components/NotificationBell';
 import { AccessibleDialog } from './components/AccessibleDialog';
@@ -26,9 +32,9 @@ import {
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-type Status = "pending" | "confirmed" | "rescheduled" | "completed" | "cancelled";
+type Status = "pending" | "confirmed" | "rescheduled" | "completed" | "cancelled" | "no-show";
 type BookStep = "client" | "meeting" | "executive" | "datetime" | "availability" | "review" | "confirmed";
-type ActivityAction = "created" | "pending" | "confirmed" | "rescheduled" | "cancelled" | "completed" | "updated";
+type ActivityAction = "created" | "pending" | "confirmed" | "rescheduled" | "cancelled" | "completed" | "updated" | "no-show";
 
 interface Executive { id: string; name: string; title: string; initials: string; }
 interface Appointment {
@@ -36,8 +42,8 @@ interface Appointment {
   purpose: string; notes: string; executiveId: string;
   date: string; startTime: string; duration: number; status: Status;
   createdAt: string; updatedAt: string; createdBy: string; updatedBy: string;
-  cancellationReason?: string; previousDate?: string; previousStartTime?: string;
-  clientUserId?: string;
+  cancellationReason?: string; noShowReason?:string; rescheduleReason?:string; previousDate?: string; previousStartTime?: string;
+  clientUserId?: string; requestKey?: string; creationRequestKey?: string;
 }
 export interface AppUser { id: string; name: string; email: string; role: Role; title: string; active: boolean; initials: string; executiveId?: string | null; organization?: string; phone?: string; emailVerified?: boolean; emailVerificationRequired?: boolean; }
 type BusySlot = { executiveId: string; date: string; startTime: string; duration: number; status: string };
@@ -64,10 +70,10 @@ const NOTIFICATION_DEFAULTS = { confirmations: true, rescheduling: true, cancell
 
 // ─── Utilities ────────────────────────────────────────────────────────────────
 
-function fmtDate(d: string) { return new Date(d + "T00:00:00").toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", year: "numeric" }); }
-function fmtDateShort(d: string) { return new Date(d + "T00:00:00").toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }); }
+const fmtDate = (d:string) => formatBusinessDate(d);
+const fmtDateShort = (d:string) => formatBusinessDate(d,{weekday:undefined});
 function fmtTime(t: string) { const [h, m] = t.split(":").map(Number); return `${h % 12 || 12}:${m.toString().padStart(2, "0")} ${h >= 12 ? "PM" : "AM"}`; }
-function fmtTs(ts: string) { return new Date(ts).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" }); }
+const fmtTs = formatBusinessTimestamp;
 function addMin(t: string, min: number): string { const [h, m] = t.split(":").map(Number); const total = h * 60 + m + min; return `${Math.floor(total / 60) % 24}`.padStart(2, "0") + ":" + `${total % 60}`.padStart(2, "0"); }
 function toMin(t: string): number { const [h, m] = t.split(":").map(Number); return h * 60 + m; }
 function genId(): string { return "APT-" + crypto.randomUUID(); }
@@ -77,7 +83,7 @@ function findConflict(apts: Appointment[], execId: string, date: string, startTi
   for (const a of apts) {
     if (a.executiveId !== execId || a.date !== date) continue;
     if (excludeId && a.id === excludeId) continue;
-    if (["cancelled","completed"].includes(a.status)) continue;
+    if (isClosedAppointment(a)) continue;
     const s = toMin(a.startTime), e = s + a.duration;
     if (!(end <= s || start >= e)) return a;
   }
@@ -91,6 +97,7 @@ const STATUS_CFG: Record<Status, { label: string; cls: string; dot: string }> = 
   rescheduled: { label: "Rescheduled", cls: "bg-violet-50/80 text-violet-700 border-violet-200/80",    dot: "bg-violet-500" },
   completed:   { label: "Completed",   cls: "bg-blue-50/80 text-blue-700 border-blue-200/80",          dot: "bg-blue-500" },
   cancelled:   { label: "Cancelled",   cls: "bg-red-50/80 text-red-700 border-red-200/80",             dot: "bg-red-400" },
+  'no-show':   { label: "No-show", cls: "bg-rose-50 text-rose-700 border-rose-200", dot:"bg-rose-500" },
 };
 
 const ACTIVITY_CFG: Record<ActivityAction, { label: string; Icon: React.FC<{ className?: string }>; cls: string }> = {
@@ -101,6 +108,7 @@ const ACTIVITY_CFG: Record<ActivityAction, { label: string; Icon: React.FC<{ cla
   cancelled:   { label: "Appointment Cancelled",   Icon: XCircle,       cls: "bg-red-100/80 text-red-600 border-red-200/60" },
   completed:   { label: "Appointment Completed",   Icon: CheckCheck,    cls: "bg-slate-100/80 text-slate-600 border-slate-200/60" },
   updated:     { label: "Appointment Updated",     Icon: Pencil,        cls: "bg-amber-100/80 text-amber-600 border-amber-200/60" },
+  'no-show':   {label:'Appointment No-show',Icon:User,cls:'bg-rose-50 text-rose-700 border-rose-200'},
 };
 
 const TIME_OPTIONS = Array.from({ length: 20 }, (_, i) => { const total = 8 * 60 + i * 30; return `${Math.floor(total / 60).toString().padStart(2, "0")}:${(total % 60).toString().padStart(2, "0")}`; });
@@ -196,7 +204,7 @@ function CancelModal({ apt, onConfirm, onClose }: { apt: Appointment; onConfirm:
               <h3 className="font-semibold text-slate-900">Cancel Appointment?</h3>
               <p className="text-sm text-slate-500">This appointment will be moved to history.</p>
             </div>
-            <button onClick={onClose} className="ml-auto p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-50 rounded-xl transition-all"><X className="w-4 h-4" /></button>
+            <button aria-label="Close cancellation dialog" onClick={onClose} className="ml-auto p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-50 rounded-xl transition-all"><X className="w-4 h-4" /></button>
           </div>
           <div className="bg-slate-50 rounded-xl p-4 text-sm space-y-2 mb-5 border border-slate-200">
             <div className="flex gap-2"><span className="text-slate-500 w-24 flex-shrink-0">Appointment</span><span className="font-mono text-xs text-slate-700">{apt.id}</span></div>
@@ -206,16 +214,16 @@ function CancelModal({ apt, onConfirm, onClose }: { apt: Appointment; onConfirm:
             <div className="flex gap-2"><span className="text-slate-500 w-24 flex-shrink-0">Executive</span><span className="text-slate-900">{getExec(apt.executiveId)?.name}</span></div>
           </div>
           <div className="mb-5 space-y-2.5">
-            <label className="block text-sm font-medium text-slate-700">Cancellation Reason <span className="text-slate-400 font-normal">(optional)</span></label>
-            <select value={preset} onChange={e => setPreset(e.target.value)} className={inpOk}>
+            <label htmlFor="cancellation-reason" className="block text-sm font-medium text-slate-700">Cancellation Reason <span className="text-red-500">*</span></label>
+            <select id="cancellation-reason" required value={preset} onChange={e => setPreset(e.target.value)} className={inpOk}>
               <option value="">Select a reason...</option>
               {CANCEL_REASONS.map(r => <option key={r} value={r}>{r}</option>)}
             </select>
-            {preset === "Other" && <textarea className={`${inpOk} resize-none h-20`} placeholder="Describe the reason..." value={custom} onChange={e => setCustom(e.target.value)} />}
+            {preset === "Other" && <textarea aria-label="Other cancellation reason" required maxLength={2000} className={`${inpOk} resize-none h-20`} placeholder="Describe the reason..." value={custom} onChange={e => setCustom(e.target.value)} />}
           </div>
           <div className="flex gap-3">
             <button onClick={onClose} className="flex-1 px-4 py-2.5 text-sm font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-xl transition-all">Keep Appointment</button>
-            <button onClick={() => onConfirm(apt.id, reason)} className="flex-1 px-4 py-2.5 text-sm font-medium text-white bg-red-500/90 hover:bg-red-600 rounded-xl transition-all hover:shadow-red-500/25 ">Cancel Appointment</button>
+            <button disabled={!reason.trim()} onClick={() => onConfirm(apt.id, reason.trim())} className="flex-1 px-4 py-2.5 text-sm font-medium text-white bg-red-500/90 hover:bg-red-600 rounded-xl transition-all disabled:opacity-50">Cancel Appointment</button>
           </div>
         </div>
       </div>
@@ -225,13 +233,10 @@ function CancelModal({ apt, onConfirm, onClose }: { apt: Appointment; onConfirm:
 
 function CompleteModal({ apt, onConfirm, onClose }: { apt: Appointment; onConfirm: (id: string) => void; onClose: () => void }) {
   const now = useCurrentTime(1000);
-  const { schedules, loading, error, retry } = useExecutiveSchedules(apt.status === 'pending');
-  const policy = schedules.find(schedule => schedule.id === apt.executiveId)?.policy;
   const endTime = addMin(apt.startTime, apt.duration);
-  const approvalBlocked = apt.status === 'pending' && (requiresAppointmentApproval(apt, policy) || loading || !!error || !policy);
-  const canComplete = canCompleteAppointment(apt, now) && !approvalBlocked;
-  const completionMessage = approvalBlocked
-    ? requiresAppointmentApproval(apt, policy) ? 'Approve this appointment before completing it.' : error || (loading ? 'Checking approval requirements…' : 'Executive availability could not be verified.')
+  const canComplete = canCompleteAppointment(apt, now);
+  const completionMessage = apt.status === 'pending'
+    ? 'Approve this appointment before completing it. If its start time has passed, reschedule or decline/cancel the request.'
     : 'Appointments can only be completed after their scheduled end time.';
   return (
     <AccessibleDialog title="Complete Appointment" onClose={onClose}>
@@ -254,7 +259,7 @@ function CompleteModal({ apt, onConfirm, onClose }: { apt: Appointment; onConfir
           </div>
           {!canComplete && (
             <div className="mb-4 p-3 bg-amber-50/80 border border-amber-200/70 rounded-xl text-sm text-amber-800 flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 flex-shrink-0" /> {completionMessage}{error && <button onClick={retry} className="underline">Retry</button>}
+              <AlertCircle className="w-4 h-4 flex-shrink-0" /> {completionMessage}
             </div>
           )}
           <div className="flex gap-3">
@@ -270,11 +275,12 @@ function CompleteModal({ apt, onConfirm, onClose }: { apt: Appointment; onConfir
   );
 }
 
-function RescheduleModal({ apt, appointments, onConfirm, onClose }: { apt: Appointment; appointments: Appointment[]; onConfirm: (id: string, date: string, time: string, duration: number) => void; onClose: () => void }) {
+function RescheduleModal({ apt, appointments, onConfirm, onClose }: { apt: Appointment; appointments: Appointment[]; onConfirm: (id: string, date: string, time: string, duration: number, reason:string) => void; onClose: () => void }) {
   const today = useBusinessDate();
   const [newDate, setNewDate] = useState(apt.date);
   const [newTime, setNewTime] = useState(apt.startTime);
   const [duration, setDuration] = useState(apt.duration);
+  const [reason,setReason]=useState('');
   const [checked, setChecked] = useState(false);
   const [conflict, setConflict] = useState<Appointment | null | false>(null);
   const exec = getExec(apt.executiveId);
@@ -288,9 +294,8 @@ function RescheduleModal({ apt, appointments, onConfirm, onClose }: { apt: Appoi
     if (!newTime || toMin(newTime) < 480 || toMin(newTime) + duration > 1080) { setValidationError("Appointments must fit within 8:00 AM–6:00 PM (Asia/Manila)"); return; }
     if (Date.parse(`${newDate}T${newTime}:00+08:00`) <= Date.now()) {setValidationError("Choose a start time in the future (Asia/Manila)");return;}
     try {
-      const response=await fetch('/api/availability',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...apt,date:newDate,startTime:newTime,duration})});
-      const data=await response.json();if(signatureRef.current!==scheduleSignature)return;
-      if(!response.ok)throw new Error(data.error||'Unable to check current availability');
+      const data=await requestJson('/api/availability',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...apt,date:newDate,startTime:newTime,duration})});
+      if(signatureRef.current!==scheduleSignature)return;
       setValidationError("");setConflict(false);setChecked(true);
       if(data.requireApproval)toast.info('Rescheduling requires executive approval.');
     } catch(e) {setValidationError(e instanceof Error?e.message:'Unable to check current availability. Please retry.');}
@@ -308,7 +313,7 @@ function RescheduleModal({ apt, appointments, onConfirm, onClose }: { apt: Appoi
                 <p className="text-xs text-slate-500">{apt.id} · {apt.clientName}</p>
               </div>
             </div>
-            <button onClick={onClose} className="p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-50 rounded-xl transition-all"><X className="w-4 h-4" /></button>
+            <button aria-label="Close rescheduling dialog" onClick={onClose} className="p-1.5 text-slate-400 hover:text-slate-600 hover:bg-slate-50 rounded-xl transition-all"><X className="w-4 h-4" /></button>
           </div>
           <div className="mb-5 p-3 bg-slate-50 rounded-xl text-xs text-slate-600 border border-slate-200">
             <span className="font-medium">Current Schedule:</span> {fmtDateShort(apt.date)} at {fmtTime(apt.startTime)} ({apt.duration} min) with {exec?.name}
@@ -316,23 +321,24 @@ function RescheduleModal({ apt, appointments, onConfirm, onClose }: { apt: Appoi
           <div className="space-y-4 mb-5">
             <div>
               <label className="block text-sm font-medium text-slate-700 mb-1.5">New Date <span className="text-red-500">*</span></label>
-              <input type="date" min={today} value={newDate} onChange={e => { setNewDate(e.target.value); setChecked(false); }} className={inpOk} />
+              <input aria-label="New Date" type="date" min={today} value={newDate} onChange={e => { setNewDate(e.target.value); setChecked(false); }} className={inpOk} />
             </div>
             <div className="grid grid-cols-2 gap-4">
               <div>
                 <label className="block text-sm font-medium text-slate-700 mb-1.5">Start Time</label>
-                <select value={newTime} onChange={e => { setNewTime(e.target.value); setChecked(false); }} className={inpOk}>
+                <select aria-label="New Start Time" value={newTime} onChange={e => { setNewTime(e.target.value); setChecked(false); }} className={inpOk}>
                   {TIME_OPTIONS.map(t => <option key={t} value={t}>{fmtTime(t)}</option>)}
                 </select>
               </div>
               <div>
                 <label className="block text-sm font-medium text-slate-700 mb-1.5">Duration</label>
-                <select value={duration} onChange={e => { setDuration(parseInt(e.target.value)); setChecked(false); }} className={inpOk}>
+                <select aria-label="New Duration" value={duration} onChange={e => { setDuration(parseInt(e.target.value)); setChecked(false); }} className={inpOk}>
                   {DURATION_OPTIONS.map(d => <option key={d} value={d}>{d} min</option>)}
                 </select>
               </div>
             </div>
             <p className="text-sm text-slate-500">End time: <span className="font-medium text-slate-900">{fmtTime(endTime)}</span></p>
+            <label className="block text-sm font-medium text-slate-700">Rescheduling reason<textarea required maxLength={2000} value={reason} onChange={e=>setReason(e.target.value)} className={`${inpOk} mt-2 h-20 resize-y`} placeholder="Why is the meeting being moved?"/></label>
           </div>
           {validationError && <p role="alert" className="text-sm text-red-600 mb-3">{validationError}</p>}
           {checked && (
@@ -350,7 +356,7 @@ function RescheduleModal({ apt, appointments, onConfirm, onClose }: { apt: Appoi
                 <Check className="w-4 h-4" /> Check Availability
               </button>
             ) : (
-              <button onClick={() => onConfirm(apt.id, newDate, newTime, duration)} className="ui-button-primary flex-1 flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white rounded-xl transition-all">
+              <button disabled={!reason.trim()} onClick={() => onConfirm(apt.id, newDate, newTime, duration,reason.trim())} className="ui-button-primary flex-1 flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium text-white rounded-xl transition-all disabled:opacity-50">
                 <RefreshCw className="w-4 h-4" /> Confirm Reschedule
               </button>
             )}
@@ -363,7 +369,9 @@ function RescheduleModal({ apt, appointments, onConfirm, onClose }: { apt: Appoi
 
 // ─── Login ────────────────────────────────────────────────────────────────────
 
-function LoginView({ onLogin }: { onLogin: (user: AppUser, registered?: boolean) => void }) {
+function LoginView({ onLogin,notice='' }: { onLogin: (user: AppUser, registered?: boolean) => void;notice?:string }) {
+  const {request,active}=useRequestScope(),loginLock=useRef(false);
+  const [signInHelp,setSignInHelp]=useState(false),[configRevision,setConfigRevision]=useState(0);
   const [clientAccess, setClientAccess] = useState<'register' | 'resend' | 'verify' | null>(() => window.location.hash.startsWith('#verify=') ? 'verify' : null);
   const [verificationRequired, setVerificationRequired] = useState<boolean | null>(null);
   const [email, setEmail] = useState("");
@@ -375,23 +383,24 @@ function LoginView({ onLogin }: { onLogin: (user: AppUser, registered?: boolean)
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     if (STATIC_PREVIEW) return;
-    void fetch('/api/auth/config').then(async response => {
-      if (!response.ok) throw new Error('Unable to load registration settings. Please try again.');
-      setVerificationRequired((await response.json()).verificationRequired === true);
-    }).catch(error => setError(error.message));
-
-  }, []);
+    const controller=new AbortController();
+    void requestJson('/api/auth/config',{signal:controller.signal}).then(data=>setVerificationRequired(data.verificationRequired===true)).catch(error=>{if(!controller.signal.aborted&&!isCancelled(error))setError(error.message);});
+    return()=>controller.abort();
+  }, [configRevision]);
   const signIn = async (event: React.FormEvent) => {
-    event.preventDefault(); if (busy) return;
+    event.preventDefault(); if (loginLock.current) return;
     if (STATIC_PREVIEW) { const user = accounts.find(u => u.email === email); if (user) onLogin(user); else setError("Select a sample account to open the preview."); return; }
-    setBusy(true); setError("");
+    loginLock.current=true;setBusy(true); setError("");
     try {
-      const response = await fetch("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email, password }) });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "Unable to sign in");
+      const data = await request("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email, password }) });
       onLogin(data.user);
-    } catch (error) { setError(error instanceof Error ? error.message : "Unable to sign in"); }
-    finally { setBusy(false); }
+    } catch (error) {
+      if(!active()||isCancelled(error))return;
+      if(error instanceof ApiError&&error.uncertain){
+        try{const data=await request('/api/auth/me');if(data.user?.email.toLowerCase()===email.trim().toLowerCase()){onLogin(data.user);return;}}catch{/* A fresh sign-in is safe; do not replay it automatically. */}
+      }
+      if(active())setError(error instanceof Error ? error.message : "Unable to sign in");
+    } finally {loginLock.current=false;if(active())setBusy(false); }
   };
   if (clientAccess && !STATIC_PREVIEW && verificationRequired !== null) return <ClientAccess initialMode={clientAccess} verificationRequired={verificationRequired} onRegistered={user => onLogin(user, true)} onBack={() => setClientAccess(null)} />;
   return (
@@ -420,6 +429,7 @@ function LoginView({ onLogin }: { onLogin: (user: AppUser, registered?: boolean)
           <h1 className="text-2xl font-semibold text-slate-900 tracking-tight">Welcome back</h1>
           <p className="text-sm text-slate-500 mt-2">{STATIC_PREVIEW ? "Choose an account to explore the frontend preview." : "Sign in to manage your appointments."}</p>
         </div>
+        {notice&&<p role="status" className="text-sm bg-amber-50 border border-amber-200 text-amber-900 rounded-xl p-3 mb-4">{notice}</p>}
         {!STATIC_PREVIEW && <form onSubmit={signIn} className="space-y-4">
           <div>
             <label htmlFor="login-email" className="block text-sm font-medium text-slate-700 mb-1.5">Email</label>
@@ -428,7 +438,7 @@ function LoginView({ onLogin }: { onLogin: (user: AppUser, registered?: boolean)
           <div>
             <div className="flex items-center justify-between mb-1.5">
               <label htmlFor="login-password" className="block text-sm font-medium text-slate-700">Password</label>
-              <button type="button" className="text-xs text-blue-600 hover:underline">Forgot password?</button>
+              <button type="button" onClick={()=>setSignInHelp(true)} className="text-xs text-blue-600 hover:underline">Need help signing in?</button>
             </div>
             <div className="login-password-control">
               <input id="login-password" required autoComplete="current-password" type={showPassword ? "text" : "password"} value={password} onChange={e => { setPassword(e.target.value); setError(""); }} placeholder="••••••••" className={inpOk} />
@@ -437,10 +447,11 @@ function LoginView({ onLogin }: { onLogin: (user: AppUser, registered?: boolean)
               </button>
             </div>
           </div>
-          {error && <div className="p-3 bg-red-50/80 border border-red-200/70 rounded-xl text-sm text-red-700 flex items-center gap-2"><AlertCircle className="w-4 h-4 flex-shrink-0" /> {error}</div>}
+          {error && <div role="alert" className="p-3 bg-red-50/80 border border-red-200/70 rounded-xl text-sm text-red-700"><AlertCircle className="w-4 h-4 inline mr-2" /> {error}{verificationRequired===null&&<button type="button" onClick={()=>setConfigRevision(value=>value+1)} className="underline ml-2">Retry registration settings</button>}</div>}
           <button type="submit" disabled={busy} className="ui-button-primary w-full font-semibold py-3 rounded-lg text-sm">{busy ? "Signing in…" : "Sign In"}</button>
         </form>}
-        {!STATIC_PREVIEW && <div className="client-signup-links"><span>New here?</span><button type="button" disabled={verificationRequired === null} onClick={() => setClientAccess('register')}>Create client account</button>{verificationRequired && <button type="button" onClick={() => setClientAccess('resend')}>Resend verification</button>}</div>}
+        {!STATIC_PREVIEW && <div className="client-signup-links"><span>New here?</span><button type="button" disabled={busy||verificationRequired === null} onClick={() => setClientAccess('register')}>Create client account</button>{verificationRequired && <button disabled={busy} type="button" onClick={() => setClientAccess('resend')}>Resend verification</button>}</div>}
+        {signInHelp&&<AccessibleDialog title="Sign-in help" onClose={()=>setSignInHelp(false)}><div className="relative ui-surface rounded-2xl max-w-md p-6 space-y-4"><h2 className="font-semibold text-lg">Sign-in help</h2><p className="text-sm text-slate-600">Check your email address and password. If you have forgotten your password or your account is inactive, contact the appointment office or your system administrator for assistance. Self-service password recovery is not currently available.</p><button onClick={()=>setSignInHelp(false)} className="ui-button-primary rounded-lg px-4 py-2">Close help</button></div></AccessibleDialog>}
         {STATIC_PREVIEW && accounts.length > 0 && <div className="mt-6 pt-5 border-t border-slate-200">
           <button aria-expanded={demoOpen} onClick={() => setDemoOpen(o => !o)} className="w-full flex items-center justify-between text-sm text-slate-500 hover:text-slate-700 transition-colors">
             <span>Sample accounts</span>
@@ -475,6 +486,8 @@ function DashboardView({ appointments, activityLog, onViewDetail, onNav, current
   onViewDetail: (id: string) => void; onNav: (v: AppView) => void; currentUser: AppUser;
 }) {
   const today = useBusinessDate();
+  const now = useCurrentTime(1000);
+  const upcomingAll = appointments.filter(a => isUpcomingAppointment(a, now)).sort(compareAppointmentStarts);
   const todayApts = appointments.filter(a => a.date === today && a.status !== "cancelled");
   const recentActivity = [...activityLog].sort((a, b) => b.timestamp.localeCompare(a.timestamp)).slice(0, 8);
   const todayDisplay = new Date(today + "T00:00:00").toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" });
@@ -483,13 +496,12 @@ function DashboardView({ appointments, activityLog, onViewDetail, onNav, current
     { label: "Total",     value: appointments.length,                                                                                Icon: BarChart3,   cls: "text-slate-700",   bg: "bg-slate-100/80 border-slate-200/60" },
     { label: "Today",     value: todayApts.length,                                                                                  Icon: CalendarDays, cls: "text-blue-700",   bg: "bg-blue-100/80 border-blue-200/60" },
     { label: "Pending",   value: appointments.filter(a => a.status === "pending").length,                                           Icon: AlertCircle,  cls: "text-amber-700",  bg: "bg-amber-100/80 border-amber-200/60" },
-    { label: "Upcoming",  value: appointments.filter(a => a.date > today && !["cancelled","completed"].includes(a.status)).length,  Icon: TrendingUp,   cls: "text-indigo-700", bg: "bg-indigo-100/80 border-indigo-200/60" },
+    { label: "Upcoming",  value: upcomingAll.length,  Icon: TrendingUp,   cls: "text-indigo-700", bg: "bg-indigo-100/80 border-indigo-200/60" },
     { label: "Completed", value: appointments.filter(a => a.status === "completed").length,                                        Icon: CheckCheck,   cls: "text-emerald-700",bg: "bg-emerald-100/80 border-emerald-200/60" },
     { label: "Cancelled", value: appointments.filter(a => a.status === "cancelled").length,                                        Icon: Ban,          cls: "text-red-700",    bg: "bg-red-100/80 border-red-200/60" },
   ];
 
-  const upcoming = appointments.filter(a => a.date >= today && !["cancelled","completed"].includes(a.status))
-    .sort((a, b) => a.date.localeCompare(b.date) || a.startTime.localeCompare(b.startTime)).slice(0, 5);
+  const upcoming = upcomingAll.slice(0, 5);
 
   return (
     <div className="dashboard-page p-4 md:p-6 space-y-6">
@@ -526,6 +538,7 @@ function DashboardView({ appointments, activityLog, onViewDetail, onNav, current
         ))}
       </div>
 
+      <AppointmentFollowUpPanel appointments={appointments} role={currentUser.role} now={now} onViewDetail={onViewDetail}/>
       <div className="dashboard-content-grid">
         <div className={`dashboard-today ${glass} rounded-xl overflow-hidden`}>
           <div className="dashboard-card-header">
@@ -560,7 +573,7 @@ function DashboardView({ appointments, activityLog, onViewDetail, onNav, current
         <div className={`dashboard-summary ${glass} rounded-xl overflow-hidden`}>
           <div className="dashboard-card-header"><div><h3>Status Summary</h3><p>All appointments by status</p></div><div className="dashboard-summary-total"><strong className="tabular-nums">{appointments.length}</strong><span>Total</span></div></div>
           <div className="dashboard-status-list">
-            {(["confirmed","pending","rescheduled","completed","cancelled"] as Status[]).map(s => {
+            {(["confirmed","pending","rescheduled","completed","cancelled","no-show"] as Status[]).map(s => {
               const count = appointments.filter(a => a.status === s).length;
               const pct = appointments.length > 0 ? (count / appointments.length) * 100 : 0;
               return (
@@ -634,10 +647,11 @@ function DashboardView({ appointments, activityLog, onViewDetail, onNav, current
 
 // ─── Appointments List ────────────────────────────────────────────────────────
 
-function AppointmentsView({ appointments, onViewDetail, onEdit, onNewAppointment, onCancel, onComplete, onReschedule, currentUser, initialSearch, approvalQueue = false }: {
+function AppointmentsView({ appointments, onViewDetail, onEdit, onNewAppointment, onCancel, onComplete, onNoShow, onReschedule, currentUser, initialSearch, approvalQueue = false }: {
   appointments: Appointment[]; initialSearch: string; approvalQueue?: boolean; onViewDetail: (id: string) => void; onEdit: (id: string) => void;
-  onNewAppointment: () => void; onCancel: (id: string) => void; onComplete: (id: string) => void; onReschedule: (id: string) => void; currentUser: AppUser;
+  onNewAppointment: () => void; onCancel: (id: string) => void; onComplete: (id: string) => void; onNoShow:(id:string)=>void; onReschedule: (id: string) => void; currentUser: AppUser;
 }) {
+  const now = useCurrentTime(1000);
   const [tab, setTab] = useState("all");
   const [search, setSearch] = useState("");
   useEffect(() => setSearch(initialSearch), [initialSearch]);
@@ -647,26 +661,30 @@ function AppointmentsView({ appointments, onViewDetail, onEdit, onNewAppointment
   const tabs = [
     { id: "all",         label: "All",         count: () => appointments.length },
     { id: "today",       label: "Today",        count: () => appointments.filter(a => a.date === today).length },
-    { id: "upcoming",    label: "Upcoming",     count: () => appointments.filter(a => a.date > today && !["cancelled","completed"].includes(a.status)).length },
+    { id: "upcoming",    label: "Upcoming",     count: () => appointments.filter(a => isUpcomingAppointment(a, now)).length },
+    { id:'past-due',label:'Past due',count:()=>appointments.filter(a=>appointmentFollowUp(a,now)==='past-due').length },
+    { id:'awaiting-completion',label:'Awaiting completion',count:()=>appointments.filter(a=>appointmentFollowUp(a,now)==='awaiting-completion').length },
     { id: "pending",     label: "Pending",      count: () => appointments.filter(a => a.status === "pending").length },
     { id: "confirmed",   label: "Confirmed",    count: () => appointments.filter(a => a.status === "confirmed").length },
     { id: "rescheduled", label: "Rescheduled",  count: () => appointments.filter(a => a.status === "rescheduled").length },
     { id: "completed",   label: "Completed",    count: () => appointments.filter(a => a.status === "completed").length },
     { id: "cancelled",   label: "Cancelled",    count: () => appointments.filter(a => a.status === "cancelled").length },
+    { id:'no-show',label:'No-show',count:()=>appointments.filter(a=>a.status==='no-show').length },
   ];
   const filtered = useMemo(() => {
     let r = [...appointments];
     if (tab === "today") r = r.filter(a => a.date === today);
-    else if (tab === "upcoming") r = r.filter(a => a.date > today && !["cancelled","completed"].includes(a.status));
-    else if (["pending","confirmed","rescheduled","completed","cancelled"].includes(tab)) r = r.filter(a => a.status === tab);
+    else if (tab === "upcoming") r = r.filter(a => isUpcomingAppointment(a, now));
+    else if(['past-due','awaiting-completion'].includes(tab))r=r.filter(a=>appointmentFollowUp(a,now)===tab);
+    else if (["pending","confirmed","rescheduled","completed","cancelled","no-show"].includes(tab)) r = r.filter(a => a.status === tab);
     if (search) { const q = search.toLowerCase(); r = r.filter(a => a.clientName.toLowerCase().includes(q) || a.clientOrg.toLowerCase().includes(q) || a.purpose.toLowerCase().includes(q) || a.id.toLowerCase().includes(q)); }
     if (executiveFilter !== "all") r = r.filter(a => a.executiveId === executiveFilter);
     if (dateFilter) r = r.filter(a => a.date === dateFilter);
-    return r.sort((a, b) => b.date.localeCompare(a.date) || b.startTime.localeCompare(a.startTime));
-  }, [appointments, tab, search, executiveFilter, dateFilter, today]);
+    return r.sort(['upcoming','past-due','awaiting-completion'].includes(tab) ? compareAppointmentStarts : (a, b) => b.date.localeCompare(a.date) || b.startTime.localeCompare(a.startTime));
+  }, [appointments, tab, search, executiveFilter, dateFilter, today, now]);
   const isAssistant = currentUser.role === "assistant";
   const isClient = currentUser.role === "client";
-  const now = useCurrentTime();
+
   return (
     <div className="p-4 md:p-6 space-y-5">
       <div className="page-toolbar flex items-center justify-between flex-wrap gap-4">
@@ -712,7 +730,7 @@ function AppointmentsView({ appointments, onViewDetail, onEdit, onNewAppointment
             </thead>
             <tbody className="divide-y divide-slate-100">
               {filtered.map(apt => {
-                const isActive = !["completed","cancelled"].includes(apt.status);
+                const isActive = !isClosedAppointment(apt);
                 const canManage = isAssistant || isClient && apt.clientUserId === currentUser.id && Date.parse(`${apt.date}T${apt.startTime}:00+08:00`) > now;
                 return (
                   <tr key={apt.id} className="hover:bg-slate-50 transition-all">
@@ -724,7 +742,7 @@ function AppointmentsView({ appointments, onViewDetail, onEdit, onNewAppointment
                     <td className="px-4 py-3.5 text-slate-600 whitespace-nowrap">{fmtDateShort(apt.date)}</td>
                     <td className="px-4 py-3.5 text-slate-600 whitespace-nowrap">{fmtTime(apt.startTime)}</td>
                     <td className="px-4 py-3.5 text-slate-500 hidden md:table-cell">{apt.duration}m</td>
-                    <td className="px-4 py-3.5"><StatusBadge status={apt.status} /></td>
+                    <td className="px-4 py-3.5"><div className="flex flex-wrap gap-1"><StatusBadge status={apt.status} /><FollowUpBadge appointment={apt} now={now}/></div></td>
                     <td className="px-4 py-3.5">
                       <div className="flex items-center gap-0.5">
                         <Tip label="View"><button onClick={() => onViewDetail(apt.id)} className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50/60 rounded-lg transition-all"><Eye className="w-3.5 h-3.5" /></button></Tip>
@@ -732,6 +750,7 @@ function AppointmentsView({ appointments, onViewDetail, onEdit, onNewAppointment
                           <Tip label="Edit"><button onClick={() => onEdit(apt.id)} className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50/60 rounded-lg transition-all"><Pencil className="w-3.5 h-3.5" /></button></Tip>
                           <Tip label="Reschedule"><button onClick={() => onReschedule(apt.id)} className="p-1.5 text-slate-400 hover:text-purple-600 hover:bg-purple-50/60 rounded-lg transition-all"><RefreshCw className="w-3.5 h-3.5" /></button></Tip>
                           {isAssistant && <Tip label="Complete"><button onClick={() => onComplete(apt.id)} className="p-1.5 text-slate-400 hover:text-emerald-600 hover:bg-emerald-50/60 rounded-lg transition-all"><CheckCircle2 className="w-3.5 h-3.5" /></button></Tip>}
+                          {isAssistant&&canMarkNoShow(apt,now)&&<button aria-label="Record No-show" onClick={()=>onNoShow(apt.id)} className="px-2 py-1 text-xs text-rose-700 hover:bg-rose-50 rounded-lg">No-show</button>}
                           <Tip label="Cancel"><button onClick={() => onCancel(apt.id)} className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50/60 rounded-lg transition-all"><XCircle className="w-3.5 h-3.5" /></button></Tip>
                         </>}
                       </div>
@@ -783,10 +802,10 @@ const Card = ({ title, Icon, children }: { title: string; Icon: React.FC<{ class
   );
 
 
-function NewAppointmentView({ appointments, busySlots, onSave, onBack, onViewDetail, onNavDashboard, currentUser, editData, preFill, defaultDuration }: {
+function NewAppointmentView({ appointments, busySlots, onSave, onBack, onViewDetail, onNavDashboard, currentUser, editData, preFill, defaultDuration, saveBlocked }: {
   appointments: Appointment[]; busySlots: BusySlot[]; onSave: (apt: Appointment) => Promise<Appointment>;
   onBack: () => void; onViewDetail: (id: string) => void; onNavDashboard: () => void;
-  currentUser: AppUser; editData?: Appointment; preFill?: { date?: string; startTime?: string; executiveId?: string; duration?: number }; defaultDuration: number;
+  currentUser: AppUser; editData?: Appointment; preFill?: { date?: string; startTime?: string; executiveId?: string; duration?: number }; defaultDuration: number; saveBlocked: boolean;
 }) {
   const isClient = currentUser.role === "client";
   const availabilityAppointments = useMemo(() => [...appointments, ...busySlots.map((slot,index) => ({...slot,id:"unavailable-"+index}))], [appointments,busySlots]);
@@ -800,6 +819,9 @@ function NewAppointmentView({ appointments, busySlots, onSave, onBack, onViewDet
     executiveId: editData?.executiveId ?? preFill?.executiveId ?? "", date: editData?.date ?? preFill?.date ?? "",
     startTime: editData?.startTime ?? preFill?.startTime ?? "", duration: String(editData?.duration ?? preFill?.duration ?? defaultDuration),
   });
+  const initialForm = useRef(JSON.stringify(form));
+  const creationKey = useRef(crypto.randomUUID());
+  const [saveError,setSaveError] = useState('');
   const [errors, setErrors] = useState<Partial<Record<keyof BookForm, string>>>({});
   const [avConflict, setAvConflict] = useState<Appointment | false | undefined>(undefined);
   const [availabilityBusy, setAvailabilityBusy] = useState(false);
@@ -814,6 +836,7 @@ function NewAppointmentView({ appointments, busySlots, onSave, onBack, onViewDet
   const today = useBusinessDate();
   const [savedApt, setSavedApt] = useState<Appointment | null>(null);
 
+  useUnsavedChanges(step!=="confirmed" && JSON.stringify(form)!==initialForm.current, confirming);
   const dur = parseInt(form.duration || "60");
   const endTime = form.startTime ? addMin(form.startTime, dur) : "";
   const selectedExec = EXECUTIVES.find(e => e.id === form.executiveId);
@@ -863,10 +886,9 @@ function NewAppointmentView({ appointments, busySlots, onSave, onBack, onViewDet
     const controller = new AbortController(); availabilityController.current = controller;
     setAvailabilityBusy(true); setAvailabilityError(''); setVerifiedSignature(''); setAvConflict(undefined);
     try {
-      const response = await fetch('/api/availability', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal, body: JSON.stringify({ ...candidate, duration: Number(candidate.duration), id: editData?.id }) });
-      const data = await response.json();
+      const data = await requestJson('/api/availability', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal, body: JSON.stringify({ ...candidate, duration: Number(candidate.duration), id: editData?.id }) });
       if (request !== availabilityRequest.current || signature !== formSignatureRef.current) return false;
-      if (!response.ok || data.available !== true) {
+      if (data.available !== true) {
         const message = data.error || 'This time is not available. Please select another time.';
         const conflictId = /^Schedule conflict with ([\w-]+)\./.exec(message)?.[1];
         setAvConflict(conflictId ? appointments.find(appointment => appointment.id === conflictId) : undefined);
@@ -877,7 +899,7 @@ function NewAppointmentView({ appointments, busySlots, onSave, onBack, onViewDet
       if (data.requireApproval) toast.info('This appointment requires approval. Your request will remain pending.');
       return true;
     } catch (failure) {
-      if (request === availabilityRequest.current && !controller.signal.aborted) setAvailabilityError('Unable to check current availability. Please retry.');
+      if (request === availabilityRequest.current && !controller.signal.aborted) setAvailabilityError(failure instanceof Error ? failure.message : 'Unable to check current availability. Please retry.');
       return false;
     } finally { if (request === availabilityRequest.current) setAvailabilityBusy(false); }
   };
@@ -902,12 +924,12 @@ function NewAppointmentView({ appointments, busySlots, onSave, onBack, onViewDet
 
   const handleConfirm = async () => {
     if (confirmingRef.current) return;
-    confirmingRef.current = true; setConfirming(true);
+    confirmingRef.current = true; setConfirming(true); setSaveError('');
     try {
       if (!await checkAvailability(form)) { setStep('availability'); return; }
       const now = new Date().toISOString();
       const apt: Appointment = {
-        id: editData?.id ?? genId(), clientName: form.clientName, clientOrg: form.clientOrg,
+        id: editData?.id ?? genId(), ...(!isEdit?{requestKey:creationKey.current}:{}), clientName: form.clientName, clientOrg: form.clientOrg,
         clientEmail: form.clientEmail, clientPhone: form.clientPhone, purpose: form.purpose, notes: form.notes,
         executiveId: form.executiveId, date: form.date, startTime: form.startTime, duration: dur,
         status: submittingForApproval ? "pending" : editData?.status ?? "confirmed", createdAt: editData?.createdAt ?? now, updatedAt: editVersion ?? now,
@@ -916,7 +938,7 @@ function NewAppointmentView({ appointments, busySlots, onSave, onBack, onViewDet
       const saved = await onSave(apt);
       setSavedApt(saved);
       setStep("confirmed");
-    } catch { /* Keep the form open for retry after a failed save. */ }
+    } catch (error) { setSaveError(error instanceof Error?error.message:'Unable to save. Please review the latest record.'); }
     finally { confirmingRef.current = false; setConfirming(false); }
   };
 
@@ -1089,7 +1111,7 @@ function NewAppointmentView({ appointments, busySlots, onSave, onBack, onViewDet
       {step === "review" && (
         <div className="space-y-5">
           <div className={`${glass} rounded-2xl overflow-hidden`}>
-            <div className="px-6 py-4 border-b border-slate-200 bg-slate-50"><h3 className="font-semibold text-slate-900">Review Appointment</h3><p className="text-sm text-slate-500 mt-0.5">Confirm all details before saving.</p></div>
+            <div className="px-6 py-4 border-b border-slate-200 bg-slate-50"><h3 className="font-semibold text-slate-900">Review Appointment</h3>{saveError&&<p role="alert" className="mt-2 text-sm text-red-700">{saveError}</p>}<p className="text-sm text-slate-500 mt-0.5">Confirm all details before saving.</p></div>
             <div className="p-6 space-y-5">
               <div className="pb-5 border-b border-slate-200">
                 <div className="text-xs text-slate-500 uppercase tracking-wide mb-2">Client</div>
@@ -1114,7 +1136,7 @@ function NewAppointmentView({ appointments, busySlots, onSave, onBack, onViewDet
               <button disabled={confirming} onClick={() => setStep("availability")} className="flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-slate-600 bg-white hover:bg-slate-50 border border-slate-200 rounded-xl transition-all"><ArrowLeft className="w-4 h-4" /> Back</button>
               <button disabled={confirming} onClick={() => setStep("client")} className="flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-slate-600 bg-white hover:bg-slate-50 border border-slate-200 rounded-xl transition-all"><Pencil className="w-3.5 h-3.5" /> Edit</button>
             </div>
-            <button disabled={confirming || !availabilityVerified} onClick={handleConfirm} className="ui-button-primary flex items-center gap-2 px-6 py-2.5 text-sm font-medium text-white rounded-xl transition-all">
+            <button disabled={confirming || saveBlocked || !availabilityVerified} onClick={handleConfirm} className="ui-button-primary flex items-center gap-2 px-6 py-2.5 text-sm font-medium text-white rounded-xl transition-all">
               <Check className="w-4 h-4" /> {confirming ? 'Checking and saving…' : isEdit ? "Update Appointment" : submittingForApproval ? "Submit Appointment Request" : "Confirm Appointment"}
             </button>
           </div>
@@ -1126,14 +1148,14 @@ function NewAppointmentView({ appointments, busySlots, onSave, onBack, onViewDet
 
 // ─── Appointment Detail ───────────────────────────────────────────────────────
 
-function AppointmentDetailView({ apt, activityLog, onBack, onEdit, onCancel, onComplete, onReschedule, currentUser, onApprovalDone }: {
-  onApprovalDone: () => void; apt: Appointment; activityLog: ActivityEntry[]; onBack: () => void; onEdit: (id: string) => void;
-  onCancel: (id: string) => void; onComplete: (id: string) => void; onReschedule: (id: string) => void; currentUser: AppUser;
+function AppointmentDetailView({ apt, activityLog, onBack, onEdit, onCancel, onComplete, onNoShow, onReschedule, currentUser, onApprovalDone }: {
+  onApprovalDone: () => void | Promise<boolean>; apt: Appointment; activityLog: ActivityEntry[]; onBack: () => void; onEdit: (id: string) => void;
+  onCancel: (id: string) => void; onComplete: (id: string) => void; onNoShow:(id:string)=>void; onReschedule: (id: string) => void; currentUser: AppUser;
 }) {
   const exec = getExec(apt.executiveId);
-  const isActive = !["completed","cancelled"].includes(apt.status);
+  const isActive = !isClosedAppointment(apt);
   const isAssistant = currentUser.role === "assistant";
-  const now = useCurrentTime();
+  const now = useCurrentTime(1000);
   const canManage = isAssistant || currentUser.role === "client" && apt.clientUserId === currentUser.id && Date.parse(`${apt.date}T${apt.startTime}:00+08:00`) > now;
   const endTime = addMin(apt.startTime, apt.duration);
   const timeline = activityLog.filter(a => a.aptId === apt.id).sort((a, b) => a.timestamp.localeCompare(b.timestamp));
@@ -1161,12 +1183,15 @@ function AppointmentDetailView({ apt, activityLog, onBack, onEdit, onCancel, onC
             <Tip label="Edit"><button onClick={() => onEdit(apt.id)} className="flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-xl transition-all "><Pencil className="w-3.5 h-3.5" /> Edit</button></Tip>
             <Tip label="Reschedule"><button onClick={() => onReschedule(apt.id)} className="flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-indigo-700 bg-indigo-50/70 hover:bg-indigo-100/80 border border-indigo-200/60 rounded-xl transition-all "><RefreshCw className="w-3.5 h-3.5" /> Reschedule</button></Tip>
             {isAssistant && <Tip label="Mark as Completed"><button onClick={() => onComplete(apt.id)} className="flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-emerald-700 bg-emerald-50/70 hover:bg-emerald-100/80 border border-emerald-200/60 rounded-xl transition-all "><CheckCircle2 className="w-3.5 h-3.5" /> Complete</button></Tip>}
+            {isAssistant&&canMarkNoShow(apt,now)&&<button onClick={()=>onNoShow(apt.id)} className="px-3 py-2 text-sm font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded-xl">Record No-show</button>}
             <Tip label="Cancel Appointment"><button onClick={() => onCancel(apt.id)} className="flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-red-700 bg-red-50/70 hover:bg-red-100/80 border border-red-200/60 rounded-xl transition-all "><XCircle className="w-3.5 h-3.5" /> Cancel</button></Tip>
           </div>
         )}
       </div>
 
+      <FollowUpNotice appointment={apt} role={currentUser.role} now={now}/>
       <ApprovalControls appointment={apt} user={currentUser} onDone={onApprovalDone} />
+      {apt.status==='no-show'&&<div className="mb-5 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-900"><strong>No-show reason:</strong> <span className="whitespace-pre-wrap break-words">{apt.noShowReason}</span></div>}
       {apt.status === "rescheduled" && apt.previousDate && (
         <div className="mb-5 p-4 bg-blue-50/80 border border-blue-200/70 rounded-2xl text-sm text-blue-800 flex items-start gap-2">
           <RefreshCw className="w-4 h-4 flex-shrink-0 mt-0.5" /> Originally scheduled for <strong>{fmtDateShort(apt.previousDate)}</strong>{apt.previousStartTime ? <> at <strong>{fmtTime(apt.previousStartTime)}</strong></> : null}. Rescheduled to current time.
@@ -1194,6 +1219,7 @@ function AppointmentDetailView({ apt, activityLog, onBack, onEdit, onCancel, onC
             <dl className="px-5">
               <Row label="Purpose"><span className="font-medium">{apt.purpose}</span></Row>
               {apt.notes && <Row label="Notes">{apt.notes}</Row>}
+              {apt.rescheduleReason&&<Row label="Rescheduling reason"><span className="whitespace-pre-wrap break-words">{apt.rescheduleReason}</span></Row>}
             </dl>
           </div>
           <div className={`${glass} rounded-2xl overflow-hidden`}>
@@ -1238,9 +1264,9 @@ function AppointmentDetailView({ apt, activityLog, onBack, onEdit, onCancel, onC
             <dl className="px-5">
               <Row label="Status"><StatusBadge status={apt.status} /></Row>
               <Row label="Created By">{apt.createdBy}</Row>
-              <Row label="Created">{new Date(apt.createdAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}</Row>
+              <Row label="Created">{formatBusinessTimestamp(apt.createdAt,{hour:undefined,minute:undefined})}</Row>
               <Row label="Updated By">{apt.updatedBy}</Row>
-              <Row label="Last Updated">{new Date(apt.updatedAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}</Row>
+              <Row label="Last Updated">{formatBusinessTimestamp(apt.updatedAt,{hour:undefined,minute:undefined})}</Row>
             </dl>
           </div>
         </div>
@@ -1256,10 +1282,10 @@ function AppointmentDetailView({ apt, activityLog, onBack, onEdit, onCancel, onC
 
 function HistoryView({ appointments, onViewDetail }: { appointments: Appointment[]; onViewDetail: (id: string) => void }) {
   const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState<"all"|"completed"|"cancelled">("all");
+  const [statusFilter, setStatusFilter] = useState<"all"|"completed"|"cancelled"|"no-show">("all");
   const [dateFilter, setDateFilter] = useState("");
   const history = useMemo(() => {
-    let r = appointments.filter(a => ["completed","cancelled"].includes(a.status));
+    let r = appointments.filter(isClosedAppointment);
     if (statusFilter !== "all") r = r.filter(a => a.status === statusFilter);
     if (dateFilter) r = r.filter(a => a.date === dateFilter);
     if (search) { const q = search.toLowerCase(); r = r.filter(a => a.clientName.toLowerCase().includes(q) || a.clientOrg.toLowerCase().includes(q) || a.purpose.toLowerCase().includes(q) || a.id.toLowerCase().includes(q)); }
@@ -1271,7 +1297,7 @@ function HistoryView({ appointments, onViewDetail }: { appointments: Appointment
         <h1 className="text-xl font-semibold text-slate-900 tracking-tight">Appointment History</h1>
         <div className="flex items-center gap-3 flex-wrap">
           <div className="relative"><Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" /><input aria-label="Search appointment history" type="text" placeholder="Search history..." value={search} onChange={e => setSearch(e.target.value)} className="ui-input pl-9 pr-4 py-2 text-sm rounded-xl border border-slate-200 bg-white backdrop-blur-sm focus:outline-none focus:ring-2 focus:ring-blue-500/40 w-48 placeholder:text-slate-400" /></div>
-          <select aria-label="Filter history by status" value={statusFilter} onChange={e => setStatusFilter(e.target.value as "all"|"completed"|"cancelled")} className="px-3 py-2 text-sm rounded-xl border border-slate-200 bg-white backdrop-blur-sm focus:outline-none"><option value="all">All Status</option><option value="completed">Completed</option><option value="cancelled">Cancelled</option></select>
+          <select aria-label="Filter history by status" value={statusFilter} onChange={e => setStatusFilter(e.target.value as typeof statusFilter)} className="px-3 py-2 text-sm rounded-xl border border-slate-200 bg-white backdrop-blur-sm focus:outline-none"><option value="all">All Status</option><option value="completed">Completed</option><option value="cancelled">Cancelled</option><option value="no-show">No-show</option></select>
           <input aria-label="Filter history by date" type="date" value={dateFilter} onChange={e => setDateFilter(e.target.value)} className="px-3 py-2 text-sm rounded-xl border border-slate-200 bg-white backdrop-blur-sm focus:outline-none" />
           {(search || dateFilter || statusFilter !== "all") && <button onClick={() => { setSearch(""); setDateFilter(""); setStatusFilter("all"); }} className="px-3 py-2 text-sm text-slate-500 hover:text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-xl transition-all">Clear</button>}
         </div>
@@ -1313,8 +1339,14 @@ function HistoryView({ appointments, onViewDetail }: { appointments: Appointment
 // ─── Settings ─────────────────────────────────────────────────────────────────
 
 function UserManagementView({ currentUser, users, onUpdateUsers }: { currentUser: AppUser; users: AppUser[]; onUpdateUsers: (id: string, active: boolean) => Promise<void> }) {
+  const [target,setTarget]=useState<AppUser|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState('');
+  const busyRef=useRef(false);
+  const close=()=>{if(!busyRef.current)setTarget(null);};
+  const confirm=async()=>{if(!target||busyRef.current)return;busyRef.current=true;setBusy(true);setError('');try{await onUpdateUsers(target.id,!target.active);toast.success(`${target.name} ${target.active?'deactivated':'activated'}`);setTarget(null);}catch(cause){setError(cause instanceof Error?cause.message:'Unable to update account.');}finally{busyRef.current=false;setBusy(false);}};
   if (currentUser.role !== 'admin') return null;
-  return <div className="p-4 md:p-6 space-y-5"><div className="settings-page-heading"><h1 className="text-xl font-semibold text-slate-900 tracking-tight">User Management</h1><p>Manage account access for clients and staff.</p></div>
+  return <div className="p-4 md:p-6 space-y-5">
+    {target&&<AccessibleDialog title={target.active?'Deactivate account?':'Activate account?'} onClose={close}><div className="absolute inset-0 bg-slate-900/40" onClick={close}/><div className="relative ui-surface rounded-2xl w-full max-w-md p-6 space-y-4"><h2 className="font-semibold text-lg">{target.active?'Deactivate':'Activate'} account?</h2><p className="text-sm text-slate-600">{target.active?'Deactivate':'Activate'} <strong className="break-words">{target.name}</strong> ({target.email})? {target.active?'They will lose access to the system.':'They will regain access to the system.'}</p>{error&&<p role="alert" className="text-sm text-red-700">{error}</p>}<div className="flex justify-end gap-3"><button disabled={busy} onClick={close} className="ui-button-secondary rounded-lg px-4 py-2">Cancel</button><button disabled={busy} onClick={()=>void confirm()} className="ui-button-primary rounded-lg px-4 py-2">{busy?'Updating account...':target.active?'Confirm deactivation':'Confirm activation'}</button></div></div></AccessibleDialog>}
+<div className="settings-page-heading"><h1 className="text-xl font-semibold text-slate-900 tracking-tight">User Management</h1><p>Manage account access for clients and staff.</p></div>
         <div className={`settings-users ${glass} rounded-2xl overflow-hidden`}>
           <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
             <div className="flex items-center gap-2"><Users className="w-4 h-4 text-slate-500" /><h3 className="text-sm font-semibold text-slate-900">User accounts</h3></div>
@@ -1336,8 +1368,8 @@ function UserManagementView({ currentUser, users, onUpdateUsers }: { currentUser
                     <td className="px-4 py-3.5">
                       <div className="flex items-center gap-1">
                         <Tip label={u.active ? "Deactivate" : "Activate"}>
-                          <button disabled={STATIC_PREVIEW || u.id === currentUser.id}
-                            onClick={async () => { try { await onUpdateUsers(u.id, !u.active); toast.success(`${u.name} ${u.active ? "deactivated" : "activated"}`); } catch (error) { toast.error(error instanceof Error ? error.message : "Unable to update user"); } }}
+                          <button disabled={STATIC_PREVIEW || busy || u.id === currentUser.id}
+                            onClick={()=>{setError('');setTarget(u);}}
                             className="p-1.5 text-slate-400 hover:text-amber-600 hover:bg-amber-50/60 rounded-lg transition-all disabled:opacity-40 disabled:cursor-not-allowed">
                             {u.active ? <XCircle className="w-3.5 h-3.5" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
                           </button>
@@ -1353,38 +1385,53 @@ function UserManagementView({ currentUser, users, onUpdateUsers }: { currentUser
   </div>;
 }
 
-function SettingsView({ onLogout, currentUser, onPasswordChanged, preferences, onSavePreferences, onProfileSaved }: { onProfileSaved: (user: AppUser) => void; onLogout: () => void; currentUser: AppUser; onPasswordChanged: () => void; preferences: { calendarView: "day" | "week"; duration: number }; onSavePreferences: (input: { calendarView: "day" | "week"; duration: number }) => Promise<void> }) {
+function SettingsView({ onLogout, currentUser, onPasswordChanged, preferences, onSavePreferences, onProfileSaved }: { onProfileSaved: (user: AppUser) => void; onLogout: () => void; currentUser: AppUser; onPasswordChanged: (notice?:string) => void; preferences: { calendarView: "day" | "week"; duration: number }; onSavePreferences: (input: { calendarView: "day" | "week"; duration: number }, checkOnly?:boolean) => Promise<boolean> }) {
+  const guardSettings=useNavigationGuard(),{request,active}=useRequestScope(),passwordLock=useRef(false),preferenceLock=useRef(false);
   type SettingsTab = "profile" | "account" | "notifications" | "preferences";
   const [activeTab, setActiveTab] = useState<SettingsTab>("profile");
   const [notifications, setNotifications] = useState(NOTIFICATION_DEFAULTS);
   const [notificationBusy, setNotificationBusy] = useState(true);
+  const [notificationLoaded,setNotificationLoaded]=useState(false),[notificationError,setNotificationError]=useState(''),[notificationRevision,setNotificationRevision]=useState(0);
   const [mailConfigured, setMailConfigured] = useState(false);
   useEffect(() => {
     if (STATIC_PREVIEW) {setNotificationBusy(false);return;}
-    let active=true;
-    void Promise.all([fetch('/api/notification-preferences').then(r=>{if(!r.ok)throw new Error();return r.json();}),fetch('/api/notifications').then(r=>{if(!r.ok)throw new Error();return r.json();})]).then(([prefs,status])=>{if(active){setNotifications(prefs.preferences);setMailConfigured(status.emailConfigured);}}).catch(()=>toast.error('Unable to load notification preferences')).finally(()=>{if(active)setNotificationBusy(false);});
-    return()=>{active=false;};
-  },[currentUser.id]);
+    let active=true;const controller=new AbortController();setNotificationBusy(true);setNotificationLoaded(false);setNotificationError('');
+    void Promise.all([requestJson('/api/notification-preferences',{signal:controller.signal}),requestJson('/api/notifications',{signal:controller.signal})]).then(([prefs,status])=>{
+      if(Object.keys(NOTIFICATION_DEFAULTS).some(key=>typeof prefs.preferences?.[key]!=='boolean'))throw Error('Saved notification preferences were incomplete.');
+      if(active){setNotifications(prefs.preferences);setMailConfigured(status.emailConfigured);setNotificationLoaded(true);}
+    }).catch(error=>{if(active)setNotificationError(error instanceof Error?error.message:'Unable to load notification preferences.');}).finally(()=>{if(active)setNotificationBusy(false);});
+    return()=>{active=false;controller.abort();};
+  },[currentUser.id,notificationRevision]);
   const saveNotification = async (key: keyof typeof NOTIFICATION_DEFAULTS) => {
-    if(notificationBusy)return;setNotificationBusy(true);
+    if(notificationBusy||!notificationLoaded)return;setNotificationBusy(true);
     const next={...notifications,[key]:!notifications[key]};
-    try{const response=await fetch('/api/notification-preferences',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(next)});const data=await response.json();if(!response.ok)throw new Error(data.error||'Unable to save preferences');setNotifications(data.preferences);toast.success('Notification preference saved');}catch(e){toast.error(e instanceof Error?e.message:'Unable to save preferences');}finally{setNotificationBusy(false);}
+    try{const data=await requestJson('/api/notification-preferences',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(next)});setNotifications(data.preferences);toast.success('Notification preference saved');}
+    catch(error){setNotificationLoaded(false);setNotificationError(error instanceof Error?error.message:'Unable to save preferences.');}
+    finally{setNotificationBusy(false);}
   };
   const [calDefault, setCalDefault] = useState<"day"|"week">(preferences.calendarView);
   const [durationDefault, setDurationDefault] = useState(String(preferences.duration));
   const [passwordFields, setPasswordFields] = useState(["", "", ""]);
   const [changingPassword, setChangingPassword] = useState(false);
+  const [preferencesBusy,setPreferencesBusy]=useState(false),[preferencesError,setPreferencesError]=useState(''),[preferencesReview,setPreferencesReview]=useState(false);
+  const preferencesDirty=calDefault!==preferences.calendarView||Number(durationDefault)!==preferences.duration;
+  useUnsavedChanges(activeTab==='preferences'&&preferencesDirty,changingPassword||preferencesBusy);
+  const savePersonalPreferences=async(checkOnly=false)=>{
+    if(preferenceLock.current||preferencesReview&&!checkOnly)return;
+    preferenceLock.current=true;setPreferencesBusy(true);setPreferencesError('');
+    try{const matched=await onSavePreferences({calendarView:calDefault,duration:Number(durationDefault)},checkOnly);if(!active())return;setPreferencesReview(false);if(matched)toast.success('Preferences saved');else setPreferencesError('Latest preferences checked. Review your draft before saving again.');}
+    catch(error){if(active()&&!isCancelled(error)){setPreferencesReview(error instanceof ApiError&&error.uncertain);setPreferencesError(error instanceof Error?error.message:'Unable to save preferences.');}}
+    finally{preferenceLock.current=false;if(active())setPreferencesBusy(false);}
+  };
   const changePassword = async () => {
-    if (changingPassword) return;
+    if (passwordLock.current) return;
     if (passwordFields[1] !== passwordFields[2]) { toast.error("New passwords do not match"); return; }
-    setChangingPassword(true);
+    passwordLock.current=true;setChangingPassword(true);
     try {
-      const response = await fetch("/api/auth/password", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ currentPassword: passwordFields[0], newPassword: passwordFields[1] }) });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "Unable to update password");
+      await request("/api/auth/password", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ currentPassword: passwordFields[0], newPassword: passwordFields[1] }) });
       toast.success("Password updated. Sign in with your new password."); onPasswordChanged();
-    } catch (error) { toast.error(error instanceof Error ? error.message : "Unable to update password"); }
-    finally { setChangingPassword(false); }
+    } catch (error) {if(!active()||isCancelled(error))return;if(error instanceof ApiError&&error.uncertain){onPasswordChanged('Password change result uncertain. Sign in again; try your new password first. The change will not be submitted again automatically.');}else toast.error(error instanceof Error ? error.message : "Unable to update password"); }
+    finally {passwordLock.current=false;if(active())setChangingPassword(false); }
   };
   const tabs: { id: SettingsTab; label: string; Icon: typeof User }[] = [
     { id: "profile", label: "Profile", Icon: User },
@@ -1401,7 +1448,7 @@ function SettingsView({ onLogout, currentUser, onPasswordChanged, preferences, o
       </div>
       <div className="settings-layout">
       <nav aria-label="Settings sections" className="settings-navigation">
-        {tabs.map(t => <button key={t.id} onClick={() => setActiveTab(t.id)} aria-current={activeTab === t.id ? "page" : undefined} className={`settings-nav-item ${activeTab === t.id ? "is-active" : ""}`}><t.Icon className="w-4 h-4" />{t.label}<ChevronRight className="settings-nav-chevron w-3.5 h-3.5" /></button>)}
+        {tabs.map(t => <button key={t.id} onClick={() => {if(t.id!==activeTab)guardSettings(()=>{setCalDefault(preferences.calendarView);setDurationDefault(String(preferences.duration));setActiveTab(t.id);});}} aria-current={activeTab === t.id ? "page" : undefined} className={`settings-nav-item ${activeTab === t.id ? "is-active" : ""}`}><t.Icon className="w-4 h-4" />{t.label}<ChevronRight className="settings-nav-chevron w-3.5 h-3.5" /></button>)}
       </nav>
       <div className="settings-content">
 
@@ -1432,10 +1479,10 @@ function SettingsView({ onLogout, currentUser, onPasswordChanged, preferences, o
               {["Current Password","New Password","Confirm New Password"].map((label, index) => (
                 <div key={label} className={index === 0 ? "settings-field-wide" : undefined}>
                   <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wide mb-1.5">{label}</label>
-                  <input aria-label={label} autoComplete={index === 0 ? "current-password" : "new-password"} type="password" value={passwordFields[index]} onChange={e => setPasswordFields(fields => fields.map((value, i) => i === index ? e.target.value : value))} placeholder="••••••••" className={inpOk} />
+                  <input disabled={changingPassword} aria-label={label} autoComplete={index === 0 ? "current-password" : "new-password"} type="password" value={passwordFields[index]} onChange={e => setPasswordFields(fields => fields.map((value, i) => i === index ? e.target.value : value))} placeholder="••••••••" className={inpOk} />
                 </div>
               ))}
-              <button onClick={() => void changePassword()} disabled={STATIC_PREVIEW || changingPassword} className="ui-button-primary px-4 py-2 text-sm font-medium text-white rounded-xl transition-all">Update Password</button>
+              <button onClick={() => void changePassword()} disabled={STATIC_PREVIEW || changingPassword} className="ui-button-primary px-4 py-2 text-sm font-medium text-white rounded-xl transition-all">{changingPassword?'Updating password…':'Update Password'}</button>
             </div>
           </div>
         </div>
@@ -1445,6 +1492,8 @@ function SettingsView({ onLogout, currentUser, onPasswordChanged, preferences, o
         <div className={`${glass} rounded-2xl overflow-hidden`}>
           <div className="px-5 py-4 border-b border-slate-200 flex items-center gap-2 bg-slate-50"><Bell className="w-4 h-4 text-slate-500" /><h3 className="text-sm font-semibold text-slate-900">Notification Preferences</h3></div>
           <div className="p-6 space-y-3">
+            {notificationError&&<div role="alert" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900"><p>{notificationError} Load your saved settings before changing preferences.</p><button disabled={notificationBusy} onClick={()=>setNotificationRevision(value=>value+1)} className="mt-2 underline">Retry</button></div>}
+            {notificationBusy&&!notificationLoaded&&<p role="status">Loading saved notification preferences...</p>}
             <p className="text-xs text-slate-500">{mailConfigured ? "In-app and email notifications are available." : "In-app notifications are available. Email delivery is not configured."}</p>
             {[
               { key: "confirmations" as const, label: "Appointment Confirmations", desc: "Notify when appointments are confirmed" },
@@ -1455,7 +1504,7 @@ function SettingsView({ onLogout, currentUser, onPasswordChanged, preferences, o
             ].map(n => (
               <div key={n.key} className="settings-notification-row flex items-center justify-between p-4 bg-slate-50 rounded-xl border border-slate-200">
                 <div><div className="text-sm font-medium text-slate-900">{n.label}</div><div className="text-xs text-slate-500 mt-0.5">{n.desc}</div></div>
-                <Toggle label={n.label} checked={notifications[n.key]} disabled={notificationBusy} onChange={() => void saveNotification(n.key)} />
+                <Toggle label={n.label} checked={notifications[n.key]} disabled={notificationBusy||!notificationLoaded} onChange={() => void saveNotification(n.key)} />
               </div>
             ))}
           </div>
@@ -1468,15 +1517,17 @@ function SettingsView({ onLogout, currentUser, onPasswordChanged, preferences, o
           <div className="settings-preferences-fields p-6">
             <div>
               <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wide mb-1.5">Default Calendar View</label>
-              <div className={`flex ${glass} rounded-xl overflow-hidden`}>
-                {(["day","week"] as const).map(v => <button key={v} onClick={() => setCalDefault(v)} className={`flex-1 py-2 text-sm font-medium transition-all capitalize ${calDefault === v ? "bg-blue-600 text-white" : "text-slate-600 hover:bg-slate-50"}`}>{v}</button>)}
+              <div role="group" aria-label="Default Calendar View" className={`flex ${glass} rounded-xl overflow-hidden`}>
+                {(["day","week"] as const).map(v => <button disabled={preferencesBusy||preferencesReview} aria-pressed={calDefault===v} key={v} onClick={() => setCalDefault(v)} className={`flex-1 py-2 text-sm font-medium transition-all capitalize ${calDefault === v ? "bg-blue-600 text-white" : "text-slate-600 hover:bg-slate-50"}`}>{v}</button>)}
               </div>
             </div>
             <div>
-              <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wide mb-1.5">Default Appointment Duration</label>
-              <select value={durationDefault} onChange={e => setDurationDefault(e.target.value)} className={inpOk}>{DURATION_OPTIONS.map(d => <option key={d} value={d}>{d} minutes</option>)}</select>
+              <label htmlFor="preference-duration" className="block text-xs font-semibold text-slate-500 uppercase tracking-wide mb-1.5">Default Appointment Duration</label>
+              <select id="preference-duration" disabled={preferencesBusy||preferencesReview} value={durationDefault} onChange={e => setDurationDefault(e.target.value)} className={inpOk}>{DURATION_OPTIONS.map(d => <option key={d} value={d}>{d} minutes</option>)}</select>
             </div>
-            <button disabled={STATIC_PREVIEW} onClick={async () => { try { await onSavePreferences({ calendarView: calDefault, duration: Number(durationDefault) }); toast.success("Preferences saved"); } catch (error) { toast.error(error instanceof Error ? error.message : "Unable to save preferences"); } }} className="ui-button-primary px-4 py-2 text-sm font-medium text-white rounded-xl transition-all">Save Preferences</button>
+            {preferencesError&&<p role="alert" className="text-sm text-red-700">{preferencesError}</p>}
+            {preferencesReview&&<button disabled={preferencesBusy} onClick={()=>void savePersonalPreferences(true)} className="underline text-sm">Check saved preferences</button>}
+            <button aria-busy={preferencesBusy} disabled={STATIC_PREVIEW||preferencesBusy||preferencesReview||!preferencesDirty} onClick={()=>void savePersonalPreferences()} className="ui-button-primary px-4 py-2 text-sm font-medium text-white rounded-xl transition-all">{preferencesBusy?'Saving preferences…':'Save Preferences'}</button>
           </div>
         </div>
       )}
@@ -1491,11 +1542,15 @@ function SettingsView({ onLogout, currentUser, onPasswordChanged, preferences, o
 // ─── App ──────────────────────────────────────────────────────────────────────
 
 
-export default function App() {
+export default function App(){return <UnsavedChangesProvider><WorkspaceApp/></UnsavedChangesProvider>;}
+function WorkspaceApp() {
+  const guardNavigation=useNavigationGuard();
   const [currentUser, setCurrentUser] = useState<AppUser | null>(null);
+  const [signInNotice,setSignInNotice]=useState('');
   const [requestedView, setRequestedView] = useState<AppView>("dashboard");
   const view: AppView = canAccessView(currentUser?.role, requestedView) ? requestedView : 'dashboard';
   const setView = (next: AppView) => setRequestedView(canAccessView(currentUser?.role, next) ? next : 'dashboard');
+  const navigate=(next:AppView)=>guardNavigation(()=>setView(next));
   const [globalSearch, setGlobalSearch] = useState("");
   const [prevView, setPrevView] = useState<AppView>("appointments");
   const [appointments, setAppointments] = useState<Appointment[]>([]);
@@ -1507,13 +1562,18 @@ export default function App() {
   const [bookingKey, setBookingKey] = useState(0);
   const [cancelId, setCancelId] = useState<string | null>(null);
   const [completeId, setCompleteId] = useState<string | null>(null);
+  const [noShowId,setNoShowId]=useState<string|null>(null);
   const [rescheduleId, setRescheduleId] = useState<string | null>(null);
   const [aptPreFill, setAptPreFill] = useState<{ date?: string; startTime?: string; executiveId?: string; duration?: number } | undefined>(undefined);
 
   const [preferences, setPreferences] = useState<{ calendarView: "day" | "week"; duration: number }>({ calendarView: "week", duration: 60 });
-  const savePreferences = async (input: { calendarView: "day" | "week"; duration: number }) => {
-    const response = await fetch("/api/preferences", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) });
-    const data = await response.json(); if (!response.ok) throw new Error(data.error || "Unable to save preferences"); setPreferences(data.preferences);
+  const savePreferences = async (input: { calendarView: "day" | "week"; duration: number },checkOnly=false):Promise<boolean> => {
+    const epoch=getSessionEpoch();
+    dataRevision.current++;
+    const check=async()=>{const data=await requestJson('/api/state');if(epoch!==getSessionEpoch())throw new DOMException('Session changed','AbortError');dataRevision.current++;setPreferences(data.preferences);return data.preferences.calendarView===input.calendarView&&data.preferences.duration===input.duration;};
+    if(checkOnly){try{return await check();}catch(error){if(isCancelled(error))throw error;throw new ApiError('Unable to check saved preferences. Please retry before saving.',0,true);}}
+    try{const data=await requestJson('/api/preferences',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(input)});if(epoch!==getSessionEpoch())throw new DOMException('Session changed','AbortError');dataRevision.current++;setPreferences(data.preferences);return true;}
+    catch(error){if(error instanceof ApiError&&error.uncertain){try{return await check();}catch(cause){if(isCancelled(cause))throw cause;throw new ApiError('Save result uncertain. Check saved preferences before another submission.',0,true);}}throw error;}
   };
 
   const canCreate = !!currentUser && ["assistant", "client"].includes(currentUser.role) && !STATIC_PREVIEW;
@@ -1523,7 +1583,10 @@ export default function App() {
   const [syncError,setSyncError]=useState(''),[lastSync,setLastSync]=useState<number|null>(null),[syncBusy,setSyncBusy]=useState(false);
   const [notificationData,setNotificationData]=useState<NotificationData>({entries:[],unread:0});
   const generation=useRef(0),dataRevision=useRef(0),inFlight=useRef<Promise<boolean>|null>(null);
-  const expireSession=()=>{setLoading(false);setSyncBusy(false);setLoadError('');generation.current++;inFlight.current=null;setCurrentUser(null);setAppointments([]);setActivityLog([]);setUsers([]);setBusySlots([]);setNotificationData({entries:[],unread:0});setLastSync(null);setSyncError('');setCancelId(null);setCompleteId(null);setRescheduleId(null);setSelectedAptId(null);setEditAptId(null);setAptPreFill(undefined);setGlobalSearch('');setView('dashboard');};
+  const expireSession=()=>{advanceSessionEpoch();pendingMutation.current=null;savingRef.current=false;setSaving(false);setCheckingSave(false);setRecoveredId(null);setSaveWarning('');setLoading(false);setSyncBusy(false);setLoadError('');generation.current++;inFlight.current=null;setCurrentUser(null);setAppointments([]);setActivityLog([]);setUsers([]);setBusySlots([]);setNotificationData({entries:[],unread:0});setLastSync(null);setSyncError('');setCancelId(null);setCompleteId(null);setNoShowId(null);setRescheduleId(null);setSelectedAptId(null);setEditAptId(null);setAptPreFill(undefined);setGlobalSearch('');setView('dashboard');};
+  useEffect(()=>{window.addEventListener(SESSION_EXPIRED_EVENT,expireSession);return()=>window.removeEventListener(SESSION_EXPIRED_EVENT,expireSession);},[]);
+  const [saveWarning,setSaveWarning]=useState(''),[checkingSave,setCheckingSave]=useState(false),[recoveredId,setRecoveredId]=useState<string|null>(null);
+  const pendingMutation=useRef<{url:string;input:any}|null>(null);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const load = async (showLoading = true): Promise<boolean> => {
@@ -1561,16 +1624,14 @@ export default function App() {
     if (window.location.hash.startsWith('#verify=')) { setLoading(false); return; }
     void (async () => {
       try {
-        const response = await fetch("/api/auth/me");
-        if (!response.ok) throw new Error("Unable to connect to the server");
-        const data = await response.json(); setCurrentUser(data.user);
+        const data = await requestJson("/api/auth/me"); setCurrentUser(data.user);
         if (data.user) await load();
       } catch (error) { setLoadError(error instanceof Error ? error.message : "Unable to connect"); }
       finally { setLoading(false); }
     })();
   }, []);
   useEffect(() => {
-    if (!currentUser || STATIC_PREVIEW || view === 'new-appointment' || cancelId || completeId || rescheduleId) return;
+    if (!currentUser || STATIC_PREVIEW || view === 'new-appointment' || cancelId || completeId || noShowId || rescheduleId) return;
     let active=true,running=false,failures=0,timer:ReturnType<typeof setTimeout>,nextAt=0;
     const schedule=(delay:number)=>{clearTimeout(timer);nextAt=Date.now()+delay;timer=setTimeout(()=>void refresh(),delay);};
     const refresh=async(force=false)=>{
@@ -1584,44 +1645,59 @@ export default function App() {
     const focus=()=>void refresh(),online=()=>{failures=0;void refresh(true);},offline=()=>setSyncError('You are offline. Displayed data may be outdated.'),visible=()=>{if(!document.hidden)void refresh();};
     schedule(3000);window.addEventListener('focus',focus);window.addEventListener('online',online);window.addEventListener('offline',offline);document.addEventListener('visibilitychange',visible);
     return()=>{active=false;clearTimeout(timer);window.removeEventListener('focus',focus);window.removeEventListener('online',online);window.removeEventListener('offline',offline);document.removeEventListener('visibilitychange',visible);};
-  },[currentUser?.id,view,cancelId,completeId,rescheduleId]);
+  },[currentUser?.id,view,cancelId,completeId,noShowId,rescheduleId]);
   const logout = async () => {
     if (STATIC_PREVIEW) { setCurrentUser(null); setView("dashboard"); return; }
     try {
-      const response = await fetch("/api/auth/logout", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-      if (!response.ok) throw new Error("Unable to sign out. Please try again.");
+      await requestJson("/api/auth/logout", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
       expireSession();
-      setCancelId(null); setCompleteId(null); setRescheduleId(null); setEditAptId(null); setView("dashboard");
-    } catch (error) { toast.error(error instanceof Error ? error.message : "Unable to sign out"); }
+      setCancelId(null); setCompleteId(null); setNoShowId(null); setRescheduleId(null); setEditAptId(null); setView("dashboard");
+    } catch (error) {if(isCancelled(error))return;if(error instanceof ApiError&&error.uncertain){try{const data=await requestJson('/api/auth/me');if(!data.user){expireSession();return;}}catch{/* Preserve the current screen until sign-out is verified. */}}toast.error(error instanceof Error ? error.message : "Unable to sign out"); }
   };
   const updateUserActive = async (id: string, active: boolean) => {
-    const response = await fetch(`/api/users/${id}/active`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ active }) });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "Unable to update user");
-    setUsers(data.users);
+    const version=generation.current;
+    try{const data=await requestJson(`/api/users/${id}/active`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({active})});if(version!==generation.current)throw Error('Your session changed. Sign in and review the saved record.');setUsers(data.users);}
+    catch(error){if(version===generation.current&&error instanceof ApiError&&error.uncertain){const data=await requestJson('/api/state');if(version!==generation.current)throw error;setUsers(data.users);if(data.users?.find((user:AppUser)=>user.id===id)?.active===active)return;}throw error;}
   };
-  const persist = async (url: string, method: string, input: unknown): Promise<Appointment> => {
-    if (savingRef.current) throw new Error("A save is already in progress");
-    dataRevision.current++;savingRef.current = true; setSaving(true);
-    try {
-      const response = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) });
-      const data = await response.json();
-      if (!response.ok) {
-        if (response.status === 401) expireSession();
-        if (response.status === 409) await load(false);
-        throw new Error(data.error || "Unable to save appointment");
+  const applyWorkspace=(data:any)=>{setAppointments(data.appointments);setActivityLog(data.activityLog);setBusySlots(data.busySlots||[]);if(data.users)setUsers(data.users);};
+  const refreshPending = async ():Promise<Appointment|null> => {
+    const version=generation.current;
+    setCheckingSave(true);
+    try{
+      const data=await requestJson('/api/state');if(version!==generation.current)throw Error('Your session changed. Sign in and review the saved record.');applyWorkspace(data);
+      const pending=pendingMutation.current;pendingMutation.current=null;
+      setSaveWarning('Latest records loaded. Review the saved details before submitting again.');
+      if(!pending)return null;
+      const input=pending.input;
+      const record:Appointment|undefined=input.requestKey?data.appointments.find((a:Appointment)=>a.creationRequestKey===input.requestKey):data.appointments.find((a:Appointment)=>pending.url.includes('/'+a.id));
+      const fields=['clientName','clientOrg','clientEmail','clientPhone','purpose','notes','executiveId','date','startTime','duration'] as const;
+      const matched=record&&(pending.url.endsWith('/cancel')?record.status==='cancelled':pending.url.endsWith('/complete')?record.status==='completed':pending.url.endsWith('/no-show')?record.status==='no-show'&&record.noShowReason===input.reason.trim():pending.url.endsWith('/reschedule')?record.date===input.date&&record.startTime===input.startTime&&record.duration===input.duration:fields.every(field=>sameBookingValue(field,record[field],input[field])));
+      if(matched){setSaveWarning('');return record;}
+      return null;
+    }catch(error){if(version===generation.current)setSaveWarning('The save result is still uncertain. Check the saved result before another submission.');throw error;}
+    finally{if(version===generation.current)setCheckingSave(false);}
+  };
+  const persist = async (url: string, method: string, input: any): Promise<Appointment> => {
+    if(savingRef.current)throw Error('A save is already in progress.');
+    if(pendingMutation.current)throw Error('Check the saved result before submitting another change.');
+    const version=generation.current;
+    dataRevision.current++;savingRef.current=true;setSaving(true);setSaveWarning('');setRecoveredId(null);
+    try{
+      const data=await requestJson(url,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(input)});if(version!==generation.current)throw Error('Your session changed. Sign in and review the saved record.');applyWorkspace(data);return data.appointment;
+    }catch(error){
+      if(version!==generation.current)throw error;
+      if(error instanceof ApiError&&error.status===409)await load(false);
+      if(error instanceof ApiError&&error.uncertain){
+        pendingMutation.current={url,input};
+        try{const recovered=await refreshPending();if(recovered){toast.info('The saved appointment was verified after the interrupted response.');return recovered;}}catch{/* Keep submissions blocked until a read succeeds. */}
       }
-      setAppointments(data.appointments); setActivityLog(data.activityLog); setBusySlots(data.busySlots || []);
-      return data.appointment;
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Unable to save appointment. Please try again.");
-      throw error;
-    } finally { dataRevision.current++;savingRef.current = false; setSaving(false); }
+      toast.error(error instanceof Error?error.message:'Unable to save appointment.');throw error;
+    }finally{if(version===generation.current){dataRevision.current++;savingRef.current=false;setSaving(false);}}
   };
 
-  const handleViewDetail = (id: string) => { setPrevView(view === "detail" ? prevView : view); setSelectedAptId(id); setView("detail"); };
-  const handleEdit = (id: string) => { setBookingKey(k => k + 1); setEditAptId(id); setAptPreFill(undefined); setPrevView(view); setView("new-appointment"); };
-  const handleNewAptFromSlot = (date: string, startTime: string, executiveId: string, duration: number) => { if (!canCreate || date < businessDate()) return; setBookingKey(k => k + 1); setEditAptId(null); setAptPreFill({ date, startTime, executiveId, duration }); setView("new-appointment"); };
+  const handleViewDetail = (id: string) => guardNavigation(() => { setPrevView(view === "detail" ? prevView : view); setSelectedAptId(id); setView("detail"); });
+  const handleEdit = (id: string) => guardNavigation(() => { setBookingKey(k => k + 1); setEditAptId(id); setAptPreFill(undefined); setPrevView(view); setView("new-appointment"); });
+  const handleNewAptFromSlot = (date: string, startTime: string, executiveId: string, duration: number) => guardNavigation(() => { if (!canCreate || date < businessDate()) return; setBookingKey(k => k + 1); setEditAptId(null); setAptPreFill({ date, startTime, executiveId, duration }); setView("new-appointment"); });
 
   const handleSave = async (apt: Appointment) => {
     const isEdit = appointments.some(a => a.id === apt.id);
@@ -1643,14 +1719,18 @@ export default function App() {
       if (view === "detail") setView("history");
     } catch { /* Keep the dialog open for retry. */ }
   };
-  const handleReschedule = async (id: string, date: string, startTime: string, duration: number) => {
+  const handleNoShow=async(id:string,reason:string)=>{
+    await persist(`/api/appointments/${id}/no-show`,'POST',{reason,updatedAt:appointments.find(a=>a.id===id)?.updatedAt});
+    setNoShowId(null);toast.success('Appointment recorded as No-show');
+  };
+  const handleReschedule = async (id: string, date: string, startTime: string, duration: number,reason:string) => {
     try {
-      await persist(`/api/appointments/${id}/reschedule`, "POST", { date, startTime, duration, updatedAt: appointments.find(a => a.id === id)?.updatedAt });
+      await persist(`/api/appointments/${id}/reschedule`, "POST", { date, startTime, duration, reason, updatedAt: appointments.find(a => a.id === id)?.updatedAt });
       toast.success("Appointment rescheduled"); setRescheduleId(null);
     } catch { /* Keep the dialog open for retry. */ }
   };
 
-  if (!loading && (!currentUser || window.location.hash.startsWith("#verify="))) return <LoginView onLogin={(u, registered) => { setView("dashboard"); setGlobalSearch(""); generation.current++;inFlight.current=null;setCurrentUser(u);setSyncError('');setLastSync(null); void load(); toast.success(registered ? `Account created. Welcome, ${u.name.split(" ")[0]}!` : `Welcome back, ${u.name.split(" ")[0]}!`); }} />;
+  if (!loading && (!currentUser || window.location.hash.startsWith("#verify="))) return <LoginView notice={signInNotice} onLogin={(u, registered) => {setSignInNotice('');setView("dashboard"); setGlobalSearch(""); advanceSessionEpoch();generation.current++;inFlight.current=null;setCurrentUser(u);setSyncError('');setLastSync(null); void load(); toast.success(registered ? `Account created. Welcome, ${u.name.split(" ")[0]}!` : `Welcome back, ${u.name.split(" ")[0]}!`); }} />;
 
   if (loading || loadError) return <div className="min-h-screen flex flex-col items-center justify-center gap-4 text-slate-700" role="status">
     <p>{loading ? "Loading appointments…" : loadError}</p>
@@ -1672,29 +1752,31 @@ export default function App() {
       {saving && <div className="fixed inset-0 z-[100] bg-slate-900/20 flex items-center justify-center" role="status" aria-live="polite"><span className="bg-white px-5 py-3 rounded-xl shadow-lg">Saving appointment…</span></div>}
       {cancelId && appointments.find(a => a.id === cancelId) && <CancelModal apt={appointments.find(a => a.id === cancelId)!} onConfirm={handleCancel} onClose={() => setCancelId(null)} />}
       {completeId && appointments.find(a => a.id === completeId) && <CompleteModal apt={appointments.find(a => a.id === completeId)!} onConfirm={handleComplete} onClose={() => setCompleteId(null)} />}
+      {noShowId&&currentUser.role==='assistant'&&appointments.find(a=>a.id===noShowId)&&<NoShowModal appointment={appointments.find(a=>a.id===noShowId)!} onConfirm={handleNoShow} onClose={()=>setNoShowId(null)}/>}
       {rescheduleId && appointments.find(a => a.id === rescheduleId) && <RescheduleModal apt={appointments.find(a => a.id === rescheduleId)!} appointments={appointments} onConfirm={handleReschedule} onClose={() => setRescheduleId(null)} />}
 
-      <RoleNavigation activeView={activeNavigationView(currentUser.role, view, prevView)} pendingRequestCount={currentUser.role === 'executive' ? appointments.filter(appointment => appointment.status === 'pending' && appointment.executiveId === currentUser.executiveId).length : 0} onNav={setView} currentUser={currentUser} onLogout={() => void logout()} />
+      <RoleNavigation activeView={activeNavigationView(currentUser.role, view, prevView)} pendingRequestCount={currentUser.role === 'executive' ? appointments.filter(appointment => appointment.status === 'pending' && appointment.executiveId === currentUser.executiveId).length : 0} onNav={navigate} currentUser={currentUser} onLogout={()=>guardNavigation(()=>void logout())} />
 
       <div className="app-frame relative z-10 flex flex-col min-h-screen">
-        <FloatingHeader notificationProps={{data:notificationData,onData:data=>{dataRevision.current++;setNotificationData(data);},onSessionExpired:expireSession}} title={pageTitle(currentUser.role, view)} currentUser={currentUser} onNewAppointment={() => { setBookingKey(k => k + 1); setEditAptId(null); setAptPreFill(undefined); setView("new-appointment"); }} canCreate={!!canCreate} onOpenAppointment={handleViewDetail} onSearch={query => {setGlobalSearch(query);setView("appointments");}} />
+        <FloatingHeader notificationProps={{data:notificationData,onData:data=>{dataRevision.current++;setNotificationData(data);},onSessionExpired:expireSession}} title={pageTitle(currentUser.role, view)} currentUser={currentUser} onNewAppointment={() => guardNavigation(() => { setBookingKey(k => k + 1); setEditAptId(null); setAptPreFill(undefined); setView("new-appointment"); })} canCreate={!!canCreate} onOpenAppointment={handleViewDetail} onSearch={query => guardNavigation(()=>{setGlobalSearch(query);setView("appointments");})} />
         {!STATIC_PREVIEW && <div className={`workspace-sync ${syncError?'is-stale':''}`} role={syncError?'alert':'status'} aria-live="polite">
-          <span>{syncError || (view==='new-appointment'?'Automatic refresh paused while editing.':syncBusy?'Refreshing workspace?':'Workspace synchronized.')}{lastSync&&` Last successful update: ${new Date(lastSync).toLocaleTimeString('en-US',{timeZone:'Asia/Manila'})} (Asia/Manila).`}</span>
+          <span>{syncError || (view==='new-appointment'?'Automatic refresh paused while editing.':syncBusy?'Refreshing workspace...':'Workspace synchronized.')}{lastSync&&` Last successful update: ${formatBusinessTime(lastSync)} (Asia/Manila).`}</span>
           {syncError&&<button type="button" disabled={syncBusy} onClick={()=>void load(false)} className="ui-button-secondary rounded-lg px-3 py-1 text-xs">{syncBusy?'Retrying?':'Retry sync'}</button>}
         </div>}
+        {saveWarning&&<div role="alert" className="m-4 rounded-xl bg-amber-50 p-4 text-sm text-amber-900"><p>{saveWarning}</p>{recoveredId?<button className="mt-2 underline" onClick={()=>handleViewDetail(recoveredId)}>View saved appointment</button>:<button disabled={checkingSave||saving} className="mt-2 underline" onClick={()=>void refreshPending().then(record=>{if(record){setRecoveredId(record.id);setSaveWarning('The saved appointment was found. Open it to review the result.');}}).catch(()=>{})}>{checkingSave?'Checking saved result...':'Check saved result'}</button>}</div>}
         <main id="main-content" className="app-main flex-1 pb-6" tabIndex={-1}>
-          {view === "dashboard" && <DashboardView appointments={appointments} activityLog={activityLog} onViewDetail={handleViewDetail} onNav={setView} currentUser={currentUser} />}
-          {(view === "appointments" || view === 'approvals') && <AppointmentsView key={view} approvalQueue={view === 'approvals'} appointments={view === 'approvals' ? appointments.filter(appointment => appointment.status === 'pending' && (currentUser.role === 'admin' || appointment.executiveId === currentUser.executiveId)) : appointments} onViewDetail={handleViewDetail} onEdit={handleEdit} onNewAppointment={() => { setBookingKey(k => k + 1); setEditAptId(null); setAptPreFill(undefined); setView("new-appointment"); }} onCancel={setCancelId} onComplete={setCompleteId} onReschedule={setRescheduleId} currentUser={currentUser} initialSearch={view === 'approvals' ? '' : globalSearch} />}
+          {view === "dashboard" && <DashboardView appointments={appointments} activityLog={activityLog} onViewDetail={handleViewDetail} onNav={navigate} currentUser={currentUser} />}
+          {(view === "appointments" || view === 'approvals') && <AppointmentsView key={view} approvalQueue={view === 'approvals'} appointments={view === 'approvals' ? appointments.filter(appointment => appointment.status === 'pending' && (currentUser.role === 'admin' || appointment.executiveId === currentUser.executiveId)) : appointments} onViewDetail={handleViewDetail} onEdit={handleEdit} onNewAppointment={() => guardNavigation(() => { setBookingKey(k => k + 1); setEditAptId(null); setAptPreFill(undefined); setView("new-appointment"); })} onCancel={setCancelId} onComplete={setCompleteId} onNoShow={setNoShowId} onReschedule={setRescheduleId} currentUser={currentUser} initialSearch={view === 'approvals' ? '' : globalSearch} />}
           {view === "new-appointment" && (
-            <NewAppointmentView key={bookingKey} appointments={appointments} busySlots={busySlots} onSave={handleSave}
-              onBack={() => setView(editAptId ? prevView : "dashboard")}
-              onViewDetail={id => { setSelectedAptId(id); setView("detail"); }}
-              onNavDashboard={() => setView("dashboard")}
+            <NewAppointmentView key={bookingKey} appointments={appointments} busySlots={busySlots} onSave={handleSave} saveBlocked={!!pendingMutation.current}
+              onBack={() => navigate(editAptId ? prevView : "dashboard")}
+              onViewDetail={handleViewDetail}
+              onNavDashboard={() => navigate("dashboard")}
               currentUser={currentUser} defaultDuration={preferences.duration} editData={editApt} preFill={aptPreFill} />
           )}
           {view === "detail" && (
             selectedApt
-              ? <AppointmentDetailView apt={selectedApt} activityLog={activityLog} onBack={() => setView(prevView)} onEdit={handleEdit} onCancel={setCancelId} onComplete={setCompleteId} onReschedule={setRescheduleId} currentUser={currentUser} onApprovalDone={() => void load(false)} />
+              ? <AppointmentDetailView apt={selectedApt} activityLog={activityLog} onBack={() => setView(prevView)} onEdit={handleEdit} onCancel={setCancelId} onComplete={setCompleteId} onNoShow={setNoShowId} onReschedule={setRescheduleId} currentUser={currentUser} onApprovalDone={() => load(false)} />
               : <div className="p-6 text-slate-500 text-sm flex items-center gap-2"><AlertCircle className="w-4 h-4" /> Appointment not found.</div>
           )}
           {view === "schedule" && <ScheduleView title={pageTitle(currentUser.role, 'schedule')} busySlots={busySlots} executives={EXECUTIVES} defaultDuration={preferences.duration} appointments={appointments} onViewDetail={handleViewDetail} onNewAptFromSlot={handleNewAptFromSlot} defaultView={preferences.calendarView} canCreate={!!canCreate} />}
@@ -1703,7 +1785,7 @@ export default function App() {
           {view === "email-delivery" && currentUser.role === "admin" && <EmailDelivery />}
           {view === "system-history" && currentUser.role === "admin" && <SystemHistory />}
           {view === "history" && <HistoryView appointments={appointments} onViewDetail={handleViewDetail} />}
-          {view === "settings" && <SettingsView onProfileSaved={setCurrentUser} onLogout={() => void logout()} preferences={preferences} onSavePreferences={savePreferences} currentUser={currentUser} onPasswordChanged={expireSession} />}
+          {view === "settings" && <SettingsView key={currentUser.id} onProfileSaved={user=>{setCurrentUser(current=>current?.id===user.id?user:current);}} onLogout={()=>guardNavigation(()=>void logout())} preferences={preferences} onSavePreferences={savePreferences} currentUser={currentUser} onPasswordChanged={notice=>{setSignInNotice(notice||'Password updated. Sign in with your new password.');expireSession();}} />}
         </main>
       </div>
 

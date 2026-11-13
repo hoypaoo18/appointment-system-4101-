@@ -1,9 +1,13 @@
-import { useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { Calendar, Eye, EyeOff, ArrowLeft, MailCheck, CheckCircle2 } from 'lucide-react';
 import type { AppUser } from '../App';
+import {ApiError,isCancelled} from '../api';
+import {useRequestScope} from '../hooks/useRequestScope';
 
 type Mode = 'register' | 'resend' | 'verify';
 export function ClientAccess({ initialMode, verificationRequired, onRegistered, onBack }: { initialMode: Mode; verificationRequired: boolean; onRegistered: (user: AppUser) => void; onBack: () => void }) {
+  const {request,active}=useRequestScope(),lock=useRef(false);
+  const [registrationUncertain,setRegistrationUncertain]=useState(false);
   const [mode, setMode] = useState(initialMode);
   const [token, setToken] = useState(() => new URLSearchParams(window.location.hash.slice(1)).get('verify') || '');
   const [form, setForm] = useState({ name: '', email: '', organization: '', phone: '', password: '', confirm: '' });
@@ -20,17 +24,15 @@ export function ClientAccess({ initialMode, verificationRequired, onRegistered, 
     onBack();
   };
   const submit = async (event: FormEvent) => {
-    event.preventDefault(); if (busy) return;
+    event.preventDefault(); if (lock.current||registrationUncertain) return;
     setError(''); setMessage(''); setPreview('');
     if (mode === 'register' && form.password !== form.confirm) { setError('Passwords do not match.'); return; }
-    setBusy(true);
+    lock.current=true;setBusy(true);
     try {
-      const response = await fetch(`/api/auth/${mode === 'register' ? 'register' : mode === 'resend' ? 'resend-verification' : 'verify-email'}`, {
+      const data = await request(`/api/auth/${mode === 'register' ? 'register' : mode === 'resend' ? 'resend-verification' : 'verify-email'}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(mode === 'register' ? { name: form.name, email: form.email, organization: form.organization, phone: form.phone, password: form.password } : mode === 'resend' ? { email: form.email } : { token }),
       });
-      const data = await response.json();
-      if (!response.ok) throw Error(data.error || 'Unable to process your request. Please try again.');
       if (mode === 'register' && data.user) {
         window.history.replaceState(null, '', window.location.pathname + window.location.search);
         onRegistered(data.user);
@@ -43,8 +45,13 @@ export function ClientAccess({ initialMode, verificationRequired, onRegistered, 
         setVerified(true);
         window.history.replaceState(null, '', window.location.pathname + window.location.search);
       } else setMode('resend');
-    } catch (failure) { setError(failure instanceof Error ? failure.message : 'Unable to connect. Please try again.'); }
-    finally { setBusy(false); }
+    } catch (failure) {
+      if(!active()||isCancelled(failure))return;
+      if(mode==='register'&&failure instanceof ApiError&&failure.uncertain){
+        setRegistrationUncertain(true);
+        try{const data=await request('/api/auth/me');if(data.user?.role==='client'&&data.user.email.toLowerCase()===form.email.trim().toLowerCase()){onRegistered(data.user);return;}setError('Registration result uncertain. Return to sign in and check your account before registering again.');}catch{if(active())setError('Registration result uncertain. Return to sign in and check your account before registering again.');}
+      }else setError(failure instanceof Error ? failure.message : 'Unable to connect. Please try again.');
+    } finally {lock.current=false;if(active())setBusy(false); }
   };
   const verificationDisabled = mode !== 'register' && !verificationRequired;
   const title = verificationDisabled ? 'Ready to sign in' : verified ? 'Email verified' : mode === 'register' ? 'Create client account' : mode === 'verify' ? 'Verify your email' : 'Check your email';
@@ -74,7 +81,7 @@ export function ClientAccess({ initialMode, verificationRequired, onRegistered, 
             <p id="register-password-help" className="text-xs text-slate-500">Use at least 12 characters.</p>
             <label className="client-access-field">Confirm password<input className={input} required type="password" minLength={12} maxLength={1024} autoComplete="new-password" value={form.confirm} onChange={e => change('confirm',e.target.value)} /></label>
           </>}
-          <button disabled={busy} className="ui-button-primary w-full py-3 rounded-lg text-sm font-semibold">{busy ? 'Please wait…' : mode === 'register' ? 'Create account' : mode === 'verify' ? 'Verify email' : 'Resend verification'}</button>
+          <button disabled={busy||registrationUncertain} className="ui-button-primary w-full py-3 rounded-lg text-sm font-semibold">{busy ? 'Please wait…' : mode === 'register' ? 'Create account' : mode === 'verify' ? 'Verify email' : 'Resend verification'}</button>
         </form>}
         {mode === 'register' && verificationRequired && <button type="button" className="text-xs text-blue-700 mt-5" onClick={() => { setMode('resend'); setError(''); }}>Already registered? Resend verification</button>}
         {mode === 'verify' && !verified && verificationRequired && <button type="button" className="text-xs text-blue-700 mt-5" onClick={() => { setMode('resend'); setError(''); }}>Link expired? Request a new one</button>}

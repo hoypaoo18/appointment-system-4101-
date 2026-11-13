@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS appointments (
   executive_id VARCHAR(64) NOT NULL,
   date DATE NOT NULL, start_min INT NOT NULL,
   duration INT NOT NULL CHECK(duration > 0),
-  status ENUM('pending','confirmed','rescheduled','completed','cancelled') NOT NULL,
+  status ENUM('pending','confirmed','rescheduled','completed','cancelled','no-show') NOT NULL,
   data LONGTEXT NOT NULL CHECK(JSON_VALID(data)),
   FOREIGN KEY (executive_id) REFERENCES executives(id),
   INDEX appointment_schedule (executive_id, date, status)

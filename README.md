@@ -71,7 +71,7 @@ Open the **Local** address printed in the terminal, usually `http://127.0.0.1:51
 On development startup, the backend automatically:
 
 - Creates the configured database if it is missing.
-- Creates missing project tables and applies versioned migrations, including migration 8 for email retry tracking.
+- Creates missing project tables and applies versioned migrations, including migration 8 for email retry tracking and migration 9 for the No-show appointment outcome.
 - Seeds development staff accounts and sample records on a fresh project database.
 - Preserves existing project accounts and appointments when applying updates.
 
@@ -164,6 +164,7 @@ npm.cmd run test:priority
 npm.cmd run test:clients
 npm.cmd run test:navigation
 npm.cmd run test:executives
+npm.cmd run test:defects
 npm.cmd run test:reliability
 ```
 

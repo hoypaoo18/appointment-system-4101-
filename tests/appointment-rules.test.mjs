@@ -15,11 +15,17 @@ test('Client bookings require approval independently of the executive policy; st
   assert.equal(requiresAppointmentApproval({}, policy({requireApproval:true})), true);
 });
 
-test('Pending client requests cannot be completed after their end time before approval', () => {
-  const meeting = {...appointment,clientUserId:'client-1'};
+test('Pending staff and client requests cannot be completed at or after their end time before approval', () => {
   const after = Date.parse(date + 'T20:00:00+08:00');
-  assert.equal(canCompleteAppointment({...meeting,status:'pending'},after),false);
-  assert.equal(canCompleteAppointment({...meeting,status:'confirmed'},after),true);
+  const end=appointmentEndTime(appointment);
+  for(const ownership of [{},{clientUserId:'client-1'}]){
+    for(const instant of [end-1,end,after])assert.equal(canCompleteAppointment({...appointment,...ownership,status:'pending'},instant),false);
+    for(const status of ['confirmed','rescheduled']){
+      assert.equal(canCompleteAppointment({...appointment,...ownership,status},end-1),false);
+      assert.equal(canCompleteAppointment({...appointment,...ownership,status},end),true);
+      assert.equal(canCompleteAppointment({...appointment,...ownership,status},after),true);
+    }
+  }
 });
 
 test('Anonymous occupied times block client slots without displaying placeholder record IDs', () => {
@@ -42,7 +48,7 @@ test('Completion uses the meeting end instant, including the exact UTC+8 boundar
 
 test('Closed records and invalid schedules are never eligible for completion', () => {
   const after = Date.parse(date + 'T20:00:00+08:00');
-  for (const status of ['cancelled', 'completed']) assert.equal(canCompleteAppointment({ ...appointment, status }, after), false);
+  for (const status of ['cancelled', 'completed','no-show','unknown']) assert.equal(canCompleteAppointment({ ...appointment, status }, after), false);
   assert.equal(canCompleteAppointment({ ...appointment, duration: 0 }, after), false);
   assert.equal(canCompleteAppointment({ ...appointment, date: '2030-02-30' }, after), false);
   assert.equal(canCompleteAppointment({ ...appointment, startTime: 'invalid' }, after), false);

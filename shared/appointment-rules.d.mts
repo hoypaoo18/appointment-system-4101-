@@ -1,4 +1,5 @@
 export interface SchedulePolicy {
+  revision?: number;
   workingDays: number[];
   startTime: string;
   endTime: string;
@@ -26,6 +27,13 @@ export interface SlotAvailability {
 export const scheduleDefaults: SchedulePolicy;
 export function minute(time: string): number;
 export function businessDate(now?: number): string;
+export function appointmentStartTime(appointment: Pick<SchedulingAppointment,'date'|'startTime'>): number;
+export function isUpcomingAppointment(appointment: Pick<SchedulingAppointment,'date'|'startTime'|'status'>, now?: number): boolean;
+export function compareAppointmentStarts(a: Pick<SchedulingAppointment,'date'|'startTime'|'id'>, b: Pick<SchedulingAppointment,'date'|'startTime'|'id'>): number;
+export function canApproveAppointment(appointment: Pick<SchedulingAppointment,'date'|'startTime'|'status'>, now?: number): boolean;
+export function isClosedAppointment(appointment: {status?:string}): boolean;
+export function appointmentFollowUp(appointment: Pick<SchedulingAppointment,'date'|'startTime'|'duration'|'status'>, now?: number): 'past-due'|'awaiting-completion'|null;
+export function canMarkNoShow(appointment: Pick<SchedulingAppointment,'date'|'startTime'|'duration'|'status'>, now?: number): boolean;
 export function requiresAppointmentApproval(appointment: Pick<SchedulingAppointment, 'clientUserId'>, policy?: Pick<SchedulePolicy, 'requireApproval'>): boolean;
 export function appointmentEndTime(appointment: Pick<SchedulingAppointment, 'date' | 'startTime' | 'duration'>): number;
 export function canCompleteAppointment(appointment: Pick<SchedulingAppointment, 'date' | 'startTime' | 'duration' | 'status' | 'clientUserId'>, now?: number): boolean;

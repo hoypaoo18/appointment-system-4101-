@@ -159,7 +159,7 @@ try {
   assert.equal(declined.status,'cancelled');assert.equal(declined.cancellationReason,'Declined: Executive unavailable');
   expectStatus(await json(await a.post('/api/availability',{data:appointment('released',{startTime:'15:00'})})),200);
   pass('Client requests stay pending with staff auto-confirm enabled; only authorized approval confirms, rescheduling requires approval again, and decline releases the slot');
-  expectStatus(await json(await manager.put('/api/executive-schedules/exec-2',{data:{...scheduleDefaults,requireApproval:true}})),200);
+  expectStatus(await json(await manager.put('/api/executive-schedules/exec-2',{data:{...(await (await manager.get('/api/executive-schedules')).json()).schedules.find(row=>row.id==='exec-2').policy,requireApproval:true}})),200);
   let pending=expectStatus(await json(await a.post('/api/appointments',{data:appointment('approval',{executiveId:'exec-2',startTime:'11:00'})})),201).appointment;
   assert.equal(pending.status,'pending');
   pending=expectStatus(await json(await manager.post(`/api/appointments/${pending.id}/approve`,{data:{updatedAt:pending.updatedAt}})),200).appointment;

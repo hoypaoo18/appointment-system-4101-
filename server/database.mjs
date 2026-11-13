@@ -8,7 +8,8 @@ import { parseDatabaseJson } from './db-json.mjs';
 import { isProduction, validateProductionConfig } from './config.mjs';
 import { notificationStore } from './notifications.mjs';
 import { schedulingStore } from './scheduling.mjs';
-import { businessDate, canCompleteAppointment, requiresAppointmentApproval, slotAvailability } from '../shared/appointment-rules.mjs';
+import { businessDate, canApproveAppointment, canCompleteAppointment, canMarkNoShow, isClosedAppointment, requiresAppointmentApproval, slotAvailability } from '../shared/appointment-rules.mjs';
+import { creationRequest } from './creation-request.mjs';
 
 export const today = () => businessDate();
 const fail = (message, status = 400) => { throw Object.assign(new Error(message), { status }); };
@@ -97,7 +98,12 @@ export async function openDatabase(options = {}) {
       await query("ALTER TABLE notification_outbox MODIFY COLUMN status ENUM('pending','sending','sent','failed','skipped','uncertain') NOT NULL DEFAULT 'pending'");
       await query('INSERT IGNORE INTO migrations VALUES (8)');
     }
-    if (!initialize && (await query('SELECT version FROM migrations WHERE version IN (1,2,3,4,5,6,7,8)')).length !== 8) throw new Error('Run db:deploy before starting production');
+    if (initialize && !(await query('SELECT version FROM migrations WHERE version=9')).length) {
+      const columns=await query("SELECT COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME='appointments' AND COLUMN_NAME='status'",[name]);
+      if(!columns[0]?.COLUMN_TYPE.includes("'no-show'"))await query("ALTER TABLE appointments MODIFY COLUMN status ENUM('pending','confirmed','rescheduled','completed','cancelled','no-show') NOT NULL");
+      await query('INSERT IGNORE INTO migrations VALUES (9)');
+    }
+    if (!initialize && (await query('SELECT version FROM migrations WHERE version IN (1,2,3,4,5,6,7,8,9)')).length !== 9) throw new Error('Run db:deploy before starting production');
     const notificationTimer=setInterval(()=>void notifications.tick().catch(()=>console.error('Notification worker failed; will retry')),Math.max(1000,Number(process.env.NOTIFICATION_INTERVAL_MS)||10000));
     notificationTimer.unref();
     const get = async id => {
@@ -123,7 +129,7 @@ export async function openDatabase(options = {}) {
       if (user?.role === 'client') {
         const owned = await query('SELECT a.data FROM appointments a JOIN client_appointments c ON c.appointment_id=a.id WHERE c.user_id=? ORDER BY a.date,a.start_min,a.id', [user.id]);
         const activity = await query('SELECT a.data FROM activity a JOIN client_appointments c ON c.appointment_id=a.appointment_id WHERE c.user_id=? ORDER BY a.sequence', [user.id]);
-        const busy = await query("SELECT a.executive_id,a.date,a.start_min,a.duration FROM appointments a LEFT JOIN client_appointments c ON c.appointment_id=a.id WHERE (c.user_id IS NULL OR c.user_id<>?) AND a.date>=? AND a.status NOT IN ('cancelled','completed') ORDER BY a.date,a.start_min", [user.id,today()]);
+        const busy = await query("SELECT a.executive_id,a.date,a.start_min,a.duration FROM appointments a LEFT JOIN client_appointments c ON c.appointment_id=a.id WHERE (c.user_id IS NULL OR c.user_id<>?) AND a.date>=? AND a.status NOT IN ('cancelled','completed','no-show') ORDER BY a.date,a.start_min", [user.id,today()]);
         return {
           executives: await query('SELECT id,name,title,initials FROM executives ORDER BY id'),
           appointments: owned.map(row => parseDatabaseJson(row.data)), activityLog: activity.map(row => parseDatabaseJson(row.data)),
@@ -150,7 +156,7 @@ export async function openDatabase(options = {}) {
       if (typeof a.notes !== 'string' || a.notes.length > 10000) fail('Invalid notes');
       if (!(await db.prepare('SELECT id FROM executives WHERE id = ?').get(a.executiveId))) fail('Invalid executive');
       const policy = await scheduling.get(a.executiveId);
-      const existing = await db.prepare("SELECT data FROM appointments WHERE executive_id = ? AND date = ? AND status NOT IN ('cancelled','completed')").all(a.executiveId, a.date);
+      const existing = await db.prepare("SELECT data FROM appointments WHERE executive_id = ? AND date = ? AND status NOT IN ('cancelled','completed','no-show')").all(a.executiveId, a.date);
       const availability = slotAvailability(a, policy, existing.map(row => parseDatabaseJson(row.data)), {
         allowPast: !!old && old.date === a.date && old.startTime === a.startTime,
       });
@@ -170,13 +176,23 @@ export async function openDatabase(options = {}) {
       },
       async save(input, id, actor = 'Sarah Mitchell', meta = {}) {
         return transaction(async () => {
+          const request=!id?creationRequest(input,meta.user):null;
+          if(request){
+            const existing=await query('SELECT data FROM appointments WHERE id=?',[request.id]);
+            if(existing.length){
+              const appointment=await getForUser(request.id,meta.user);
+              if(appointment.creationRequestHash!==request.hash)fail('This booking request was already used for different details. Refresh and review the saved appointment.',409);
+              return {appointment,...await state(meta.user)};
+            }
+          }
           const old = id ? await getForUser(id,meta.user) : null;
           if (old) requireFutureClientAction(old,meta.user);
-          if (old && ['cancelled','completed'].includes(old.status)) fail('Closed appointments cannot be edited', 409);
+          if (old && isClosedAppointment(old)) fail('Closed appointments cannot be edited', 409);
           if (old && input.updatedAt !== old.updatedAt) fail('This appointment changed. Refresh and try again.', 409);
           const now = new Date(Math.max(Date.now(), old ? Date.parse(old.updatedAt) + 1 : 0)).toISOString();
           const a = { ...old, ...Object.fromEntries(['clientName','clientOrg','clientEmail','clientPhone','purpose','notes','executiveId','date','startTime','duration'].map(k => [k,input[k]])),
-            id: id || `APT-${randomUUID()}`, status: old?.status || 'confirmed', createdAt: old?.createdAt || now, createdBy: old?.createdBy || actor, updatedAt: now, updatedBy: actor };
+            id: id || request?.id || `APT-${randomUUID()}`, status: old?.status || 'confirmed', createdAt: old?.createdAt || now, createdBy: old?.createdBy || actor, updatedAt: now, updatedBy: actor,
+            ...(request?{creationRequestHash:request.hash,creationRequestKey:input.requestKey}:{}) };
           if (meta.user?.role === 'client') {
             a.clientUserId = meta.user.id; a.clientName = meta.user.name; a.clientEmail = meta.user.email;
           }
@@ -197,11 +213,11 @@ export async function openDatabase(options = {}) {
           const old = await getForUser(id,meta.user);
           if (meta.user?.role === 'client' && !['cancel','reschedule'].includes(action)) fail('You cannot perform this appointment action',403);
           requireFutureClientAction(old,meta.user);
-          if (['completed','cancelled'].includes(old.status)) fail('Appointment is already closed', 409);
+          if (isClosedAppointment(old)) fail('Appointment is already closed', 409);
           if (input.updatedAt !== old.updatedAt) fail('This appointment changed. Refresh and try again.', 409);
           const a = { ...old, updatedAt: new Date(Math.max(Date.now(), Date.parse(old.updatedAt) + 1)).toISOString(), updatedBy: actor };
           if (action === 'cancel') {
-            if (typeof input.reason !== 'string' || input.reason.length > 2000) fail('Cancellation reason must be at most 2000 characters');
+            if (typeof input.reason !== 'string' || !input.reason.trim() || input.reason.length > 2000) fail('Provide a cancellation reason (up to 2000 characters)');
             a.status = 'cancelled'; a.cancellationReason = input.reason.trim();
           } else if (action === 'approve' || action === 'decline') {
             if(meta.user?.role!=='admin' && (meta.user?.role!=='executive'||meta.user.executiveId!==a.executiveId))fail('Only the assigned executive or administrator can decide this request',403);
@@ -209,20 +225,31 @@ export async function openDatabase(options = {}) {
             if(action==='decline'){
               if(typeof input.reason!=='string'||!input.reason.trim()||input.reason.length>2000)fail('Provide a decline reason (up to 2000 characters)');
               a.status='cancelled';a.cancellationReason='Declined: '+input.reason.trim();
-            }else{await validate(a,old);a.status='confirmed';}
+            }else{
+              const checkStart=()=>{if(!canApproveAppointment(a))fail('This appointment has already started. Reschedule it to a future time or decline the request.',409);};
+              checkStart();await validate(a,old);checkStart();a.status='confirmed';
+            }
           } else if (action === 'complete') {
-            if(a.status==='pending'&&requiresAppointmentApproval(a,await scheduling.get(a.executiveId)))fail('Approve the appointment before completing it',409);
+            if(a.status==='pending')fail('Approve the appointment before completing it. If its start time has passed, reschedule or decline/cancel the request.',409);
             if (!canCompleteAppointment(a)) fail('Appointments can only be completed after their scheduled end time', 409);
             a.status = 'completed';
+          } else if (action === 'no-show') {
+            if(meta.user?.role!=='assistant')fail('Only assistants can record a no-show',403);
+            if(!canMarkNoShow(a))fail('Only confirmed or rescheduled appointments can be marked No-show after their scheduled end time',409);
+            if(typeof input.reason!=='string'||!input.reason.trim()||input.reason.length>2000)fail('Provide a no-show reason (up to 2000 characters)');
+            a.status='no-show';a.noShowReason=input.reason.trim();
           } else if (action === 'reschedule') {
+            if(input.reason!==undefined&&(typeof input.reason!=='string'||!input.reason.trim()||input.reason.length>2000))fail('Provide a rescheduling reason (up to 2000 characters)');
+            a.rescheduleReason=input.reason?.trim()||'';
             a.previousDate = old.date; a.previousStartTime = old.startTime;
             a.date = input.date; a.startTime = input.startTime; a.duration = input.duration; a.status = 'rescheduled';
             await validate(a,null,meta.user);
             if(requiresAppointmentApproval(a,await scheduling.get(a.executiveId)))a.status='pending';
           } else fail('Unknown action', 404);
-          await write(a); await log(a, a.status, actor, a.cancellationReason || (action === 'reschedule' ? `Moved from ${old.date} ${old.startTime} to ${a.date} ${a.startTime}` : undefined));
+          const outcomeReason=action==='no-show'?a.noShowReason:action==='reschedule'?a.rescheduleReason:a.cancellationReason;
+          await write(a); await log(a, a.status, actor, action==='reschedule'?`Moved from ${old.date} ${old.startTime} to ${a.date} ${a.startTime}${outcomeReason?'. Reason: '+outcomeReason:''}`:outcomeReason);
           await notifications.event(a,a.status);
-          await audit.record({ ...meta, actorName: actor, action: 'appointment.' + a.status, entityType: 'appointment', entityId: a.id, details: { before: { date: old.date, startTime: old.startTime, duration: old.duration, status: old.status }, after: { date: a.date, startTime: a.startTime, duration: a.duration, status: a.status } } });
+          await audit.record({ ...meta, actorName: actor, action: 'appointment.' + a.status, entityType: 'appointment', entityId: a.id, details: { before: { date: old.date, startTime: old.startTime, duration: old.duration, status: old.status }, after: { date: a.date, startTime: a.startTime, duration: a.duration, status: a.status }, ...(outcomeReason?{reason:outcomeReason}:{}) } });
           return { appointment: a, ...await state(meta.user) };
         });
       },

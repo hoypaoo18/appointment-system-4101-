@@ -1,3 +1,4 @@
+import { requestJson } from '../api';
 import { useEffect, useState } from 'react';
 import { scheduleDefaults, type SchedulePolicy } from '../../../shared/appointment-rules.mjs';
 import { STATIC_PREVIEW, previewData } from '../preview-data';
@@ -22,9 +23,7 @@ export function useExecutiveSchedules(enabled = true) {
       controller?.abort(); controller = new AbortController();
       if (initial) setLoading(true);
       try {
-        const response = await fetch('/api/executive-schedules', { signal: controller.signal });
-        if (!response.ok) throw new Error('Unable to load executive availability. Please retry.');
-        const data = await response.json();
+        const data = await requestJson('/api/executive-schedules', { signal: controller.signal });
         if (!Array.isArray(data.schedules)) throw new Error('Unable to load executive availability. Please retry.');
         if (active && sequence === request) { setSchedules(data.schedules); setError(''); }
       } catch (failure) {

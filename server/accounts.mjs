@@ -146,7 +146,8 @@ export function accountStore(query, transaction, audit) {
       return transaction(async () => {
         const rows = await query('SELECT * FROM users WHERE id = ?', [userId]);
         if (!rows[0]?.active || !await verifyPassword(currentPassword, rows[0].password_hash)) fail('Current password is incorrect', 400);
-        if (rows[0].role === 'client' && (newPassword.length < 12 || newPassword === DEMO_PASSWORD)) fail('Use a unique client password of at least 12 characters');
+        if (newPassword === DEMO_PASSWORD) fail('Choose a unique password. The demo password cannot be used for account passwords.');
+        if (rows[0].role === 'client' && newPassword.length < 12) fail('Use a unique client password of at least 12 characters');
         await query('UPDATE users SET password_hash = ? WHERE id = ?', [await hashPassword(newPassword),userId]);
         await query('DELETE FROM sessions WHERE user_id = ?', [userId]);
         await audit.record({ ...meta, user: publicUser(rows[0]), action: 'user.password_changed', entityType: 'user', entityId: userId });

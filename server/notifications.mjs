@@ -10,10 +10,18 @@ export function notificationStore(query, transaction, audit = { record: async ()
   const assignmentScope = "(u.role<>'executive' OR a.executive_id=u.executive_id)";
   const visibleNotifications = ' FROM notifications n JOIN users u ON u.id=n.user_id JOIN appointments a ON a.id=n.appointment_id WHERE n.user_id=? AND '+assignmentScope;
   const preferences=async userId=>{const rows=await query('SELECT data FROM notification_preferences WHERE user_id=?',[userId]);return rows.length?{...notificationDefaults,...parseDatabaseJson(rows[0].data)}:{...notificationDefaults};};
-  const list=async userId=>{
-    const rows=await query('SELECT n.id,n.occurred_at,n.read_at,n.data'+visibleNotifications+' ORDER BY n.occurred_at DESC,n.id DESC LIMIT 50',[userId]);
+  const list=async (userId,params=new URLSearchParams())=>{
+    const unreadOnly=params.get('filter')==='unread';
+    if(params.get('filter')&&!['all','unread'].includes(params.get('filter')))throw Object.assign(new Error('Invalid notification filter'),{status:400});
+    let cursor=null;
+    if(params.get('before')){
+      try{cursor=JSON.parse(Buffer.from(params.get('before'),'base64url').toString('utf8'));if(typeof cursor.time!=='string'||cursor.time.length>32||!Number.isFinite(Date.parse(cursor.time))||typeof cursor.id!=='string'||!/^NTF-[a-zA-Z0-9-]{1,60}$/.test(cursor.id))throw Error();}
+      catch{throw Object.assign(new Error('Invalid notification cursor'),{status:400});}
+    }
+    const rows=await query('SELECT n.id,n.occurred_at,n.read_at,n.data'+visibleNotifications+(unreadOnly?' AND n.read_at IS NULL':'')+(cursor?' AND (n.occurred_at<? OR (n.occurred_at=? AND n.id<?))':'')+' ORDER BY n.occurred_at DESC,n.id DESC LIMIT 51',[userId,...(cursor?[cursor.time,cursor.time,cursor.id]:[])]);
     const count=await query('SELECT COUNT(*) AS count'+visibleNotifications+' AND n.read_at IS NULL',[userId]);
-    return {entries:rows.map(r=>({id:r.id,timestamp:r.occurred_at,readAt:r.read_at,...parseDatabaseJson(r.data)})),unread:Number(count[0].count),emailConfigured:emailConfigured()};
+    const page=rows.slice(0,50),last=page.at(-1);
+    return {entries:page.map(r=>({id:r.id,timestamp:r.occurred_at,readAt:r.read_at,...parseDatabaseJson(r.data)})),unread:Number(count[0].count),hasMore:rows.length>50,nextCursor:rows.length>50?Buffer.from(JSON.stringify({time:last.occurred_at,id:last.id})).toString('base64url'):null,emailConfigured:emailConfigured()};
   };
   async function event(appointment, action, onlyUserId = null) {
     const key={pending:'confirmations',confirmed:'confirmations',updated:'confirmations',rescheduled:'rescheduling',cancelled:'cancellations',reminder:'reminders',conflict:'conflicts'}[action];

@@ -11,7 +11,7 @@ try{
  db=await openDatabase();
  const users=await db.accounts.users(),exec=users.find(u=>u.role==='executive'&&u.executiveId==='exec-1'),assistant=users.find(u=>u.role==='assistant');
  const input={clientName:'QA scheduling verification',clientOrg:'Isolated QA',clientEmail:'qa@example.com',clientPhone:'09123456789',purpose:'Verify approval and buffers',notes:'',executiveId:'exec-1',date:'2030-01-08',startTime:'10:00',duration:30};
- const policy={...structuredClone(scheduleDefaults),bufferMinutes:15,requireApproval:true,breaks:[{startTime:'12:00',endTime:'13:00'}],unavailableDates:['2030-01-09']};
+ const policy={...await db.scheduling.get('exec-1'),bufferMinutes:15,requireApproval:true,breaks:[{startTime:'12:00',endTime:'13:00'}],unavailableDates:['2030-01-09']};
  await assert.rejects(()=>db.scheduling.save('exec-1',policy,assistant,{}),/cannot change/);
  await db.scheduling.save('exec-1',policy,exec,{});
  await assert.rejects(()=>db.save({...input,startTime:'12:00'},null,assistant.name,{user:assistant}),/break/);
@@ -24,7 +24,7 @@ try{
  await assert.rejects(()=>db.action(created.appointment.id,'approve',{updatedAt:created.appointment.updatedAt},exec.name,{user:exec}),/changed/);
  const declined=await db.action(adjacent.appointment.id,'decline',{updatedAt:adjacent.appointment.updatedAt,reason:'Unavailable'},exec.name,{user:exec});assert.equal(declined.appointment.status,'cancelled');
  const moved=await db.action(approved.appointment.id,'reschedule',{updatedAt:approved.appointment.updatedAt,date:input.date,startTime:'14:00',duration:30},assistant.name,{user:assistant});assert.equal(moved.appointment.status,'pending');
- await assert.rejects(()=>db.scheduling.save('exec-1',{...policy,unavailableDates:[input.date]},exec,{}),/invalidate/);
+ await assert.rejects(()=>db.scheduling.save('exec-1',{...await db.scheduling.get('exec-1'),unavailableDates:[input.date]},exec,{}),/invalidate/);
  const n=await db.notifications.list(exec.id);assert.ok(n.entries.some(n=>n.action==='pending'));
  console.log('PASS: schedule permissions, breaks, leave, buffer boundaries, pending reservations, approvals, declines, stale updates, reapproval and notifications');
 }finally{if(db)await db.close();await admin.query('DROP DATABASE '+mysql.escapeId(name));await admin.end();}
