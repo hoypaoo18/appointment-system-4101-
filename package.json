@@ -18,7 +18,10 @@
     "test:clients": "node --env-file-if-exists=.env.local qa/client-booking.mjs",
     "test:navigation": "node --env-file-if-exists=.env.local qa/role-navigation.mjs",
     "test:executives": "node --env-file-if-exists=.env.local qa/executive-routing.mjs",
-    "test:reliability": "node --env-file-if-exists=.env.local qa/reliability.mjs"
+    "test:reliability": "node --env-file-if-exists=.env.local qa/reliability.mjs",
+    "test:workflow-fixes": "node --env-file-if-exists=.env.local qa/workflow-fixes.mjs",
+    "test:outcomes": "node --env-file-if-exists=.env.local qa/appointment-outcomes.mjs",
+    "test:defects": "node --env-file-if-exists=.env.local qa/defect-regressions.mjs"
   },
   "dependencies": {
     "@emotion/react": "11.14.0",

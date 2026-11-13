@@ -67,20 +67,23 @@ export function apiHandler(database, { environment = process.env.APP_ENV } = {})
         const ip = req.socket.remoteAddress;
         const now = Date.now();
         for (const [key, value] of attempts) if (value.until <= now) attempts.delete(key);
-        const failures = attempts.get(ip) || { count: 0, until: now + 15 * 60 * 1000 };
-        if (failures.count >= 10) {
+        const input = await readBody();
+        const account=typeof input.email==='string'?input.email.trim().toLowerCase().slice(0,255):'';
+        const attemptKey=JSON.stringify([ip,account]);
+        const failures = attempts.get(attemptKey) || { count: 0, pending:0, until: now + 15 * 60 * 1000 };
+        if (failures.count+failures.pending >= 10) {
           await database.audit.record({ ...meta, action: 'auth.login_blocked', outcome: 'denied' });
           return send(429, { error: 'Too many login attempts. Try again in 15 minutes.' });
         }
-        const input = await readBody();
+        failures.pending++;attempts.set(attemptKey,failures);
         try {
           const result = await database.accounts.login(input.email, input.password, meta);
-          attempts.delete(ip); cookie(result.token, 8 * 60 * 60);
+          failures.count=0; cookie(result.token, 8 * 60 * 60);
           return send(200, { user: result.user });
         } catch (error) { if (error.status === 401) {
-          failures.count++; attempts.set(ip, failures);
+          failures.count++;
           await database.audit.record({ ...meta, action: 'auth.login_failed', outcome: 'failure', actorName: typeof input.email === 'string' ? input.email.trim().slice(0,255) : 'Anonymous' });
-        } throw error; }
+        } throw error; } finally { failures.pending--; }
       }
       user = await database.accounts.session(cookieToken);
       if (req.method === 'GET' && path === '/api/auth/me') return send(200, { user });
@@ -104,7 +107,7 @@ export function apiHandler(database, { environment = process.env.APP_ENV } = {})
         if(req.method==='POST'&&retry){await readBody();return send(200,await database.notifications.retry(retry[1],user,meta));}
         return send(404,{error:'Not found'});
       }
-      if(req.method==='GET'&&path==='/api/notifications')return send(200,await database.notifications.list(user.id));
+      if(req.method==='GET'&&path==='/api/notifications')return send(200,await database.notifications.list(user.id,new URL(req.url,'http://localhost').searchParams));
       if(req.method==='GET'&&path==='/api/notification-preferences')return send(200,{preferences:await database.notifications.preferences(user.id)});
       if(req.method==='PUT'&&path==='/api/notification-preferences'){
         const preferences=await database.notifications.savePreferences(user,await readBody());
@@ -132,11 +135,11 @@ export function apiHandler(database, { environment = process.env.APP_ENV } = {})
         const input = await readBody();
         return send(200, { users: await database.accounts.setActive(userMatch[1], input.active, user.id, meta) });
       }
-      const match = path.match(/^\/api\/appointments(?:\/([^/]+)(?:\/(cancel|complete|reschedule|approve|decline))?)?$/);
+      const match = path.match(/^\/api\/appointments(?:\/([^/]+)(?:\/(cancel|complete|reschedule|approve|decline|no-show))?)?$/);
       if (!match || !['POST','PUT'].includes(req.method) || (req.method === 'PUT' && (!match[1] || match[2])) || (req.method === 'POST' && match[1] && !match[2])) return send(404, { error: 'Not found' });
       if(['approve','decline'].includes(match[2])){
         if(!['executive','admin'].includes(user.role))return await denied(403,'Only executives or administrators can decide requests');
-      } else if (!['assistant','client'].includes(user.role) || user.role === 'client' && match[2] === 'complete') return await denied(403, 'You cannot perform this appointment action');
+      } else if (!['assistant','client'].includes(user.role) || user.role === 'client' && ['complete','no-show'].includes(match[2])) return await denied(403, 'You cannot perform this appointment action');
       const input = await readBody();
       const result = match[2] ? await database.action(match[1], match[2], input, user.name, { ...meta, user }) : await database.save(input, match[1], user.name, { ...meta, user });
       return send(match[1] ? 200 : 201, result);

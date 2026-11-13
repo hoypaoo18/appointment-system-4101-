@@ -205,6 +205,7 @@
 .dashboard-page [data-status='rescheduled'] { --status-color: #9465d2; --status-tint: #f4effc; --status-ink: #7951b1; }
 .dashboard-page [data-status='completed'] { --status-color: #5b76d9; --status-tint: #eef2ff; --status-ink: #4860b5; }
 .dashboard-page [data-status='cancelled'] { --status-color: #d46876; --status-tint: #fdf0f2; --status-ink: #b34b59; }
+.dashboard-page [data-status='no-show'] { --status-color: #ba5b79; --status-tint: #fff0f5; --status-ink: #9b4564; }
 .dashboard-page .status-badge { padding: 5px 9px; border-color: transparent; background: var(--status-tint); color: var(--status-ink); font-size: 10px; font-weight: 600; }
 .dashboard-page .status-badge > span { background: var(--status-color); }
 .dashboard-summary-total { flex-shrink: 0; display: grid; gap: 1px; text-align: right; }

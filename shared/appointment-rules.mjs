@@ -12,6 +12,20 @@ export const businessDate = (now = Date.now()) => new Date(now + 8 * 3600000).to
 // Client-owned bookings always require approval, even when staff bookings do not.
 export const requiresAppointmentApproval = (appointment, policy) => Boolean(appointment.clientUserId || policy?.requireApproval);
 
+export function appointmentStartTime(appointment) {
+  return validDate(appointment.date) && validTime(appointment.startTime) ? Date.parse(`${appointment.date}T${appointment.startTime}:00+08:00`) : NaN;
+}
+export const isUpcomingAppointment = (appointment, now=Date.now()) => ['pending','confirmed','rescheduled'].includes(appointment.status) && appointmentStartTime(appointment)>now;
+export const compareAppointmentStarts = (a,b) => appointmentStartTime(a)-appointmentStartTime(b) || String(a.id||'').localeCompare(String(b.id||''));
+export const canApproveAppointment = (appointment, now=Date.now()) => appointment.status==='pending' && appointmentStartTime(appointment)>now;
+export const isClosedAppointment = appointment => ['completed','cancelled','no-show'].includes(appointment.status);
+export function appointmentFollowUp(appointment,now=Date.now()) {
+  if(appointment.status==='pending'&&appointmentStartTime(appointment)<=now)return 'past-due';
+  if(['confirmed','rescheduled'].includes(appointment.status)&&appointmentEndTime(appointment)<=now)return 'awaiting-completion';
+  return null;
+}
+export const canMarkNoShow = (appointment,now=Date.now()) => appointmentFollowUp(appointment,now)==='awaiting-completion';
+
 export function appointmentEndTime(appointment) {
   if (!validDate(appointment.date) || !validTime(appointment.startTime)
     || !Number.isFinite(appointment.duration) || appointment.duration <= 0) return NaN;
@@ -19,8 +33,7 @@ export function appointmentEndTime(appointment) {
 }
 
 export function canCompleteAppointment(appointment, now = Date.now()) {
-  return ['confirmed', 'rescheduled', 'pending'].includes(appointment.status)
-    && !(appointment.status === 'pending' && appointment.clientUserId)
+  return ['confirmed', 'rescheduled'].includes(appointment.status)
     && Number.isFinite(appointmentEndTime(appointment)) && appointmentEndTime(appointment) <= now;
 }
 
@@ -50,7 +63,7 @@ export function slotAvailability(appointment, policy, appointments, options = {}
   if (restriction) return restriction;
   const conflict = appointments.find(existing => existing.id !== (options.excludeId ?? appointment.id)
     && existing.executiveId === appointment.executiveId && existing.date === appointment.date
-    && !['cancelled', 'completed'].includes(existing.status)
+    && !isClosedAppointment(existing)
     && start < minute(existing.startTime) + existing.duration + policy.bufferMinutes
     && end + policy.bufferMinutes > minute(existing.startTime));
   if (conflict) {

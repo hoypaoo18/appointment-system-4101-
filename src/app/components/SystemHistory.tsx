@@ -1,6 +1,8 @@
+import { formatBusinessTimestamp } from '../../../shared/date-time.mjs';
 import { useEffect, useState } from 'react';
 import { RefreshCw, Search, ChevronLeft, ChevronRight } from 'lucide-react';
 import { STATIC_PREVIEW, previewAudit } from '../preview-data';
+import { requestJson } from '../api';
 
 interface Entry {
   id: number; timestamp: string; actorName: string; actorRole: string | null;
@@ -15,6 +17,7 @@ function Changes({ details }: { details: Record<string, unknown> }) {
   const changes = ['before', 'after'].filter(key => details[key] && typeof details[key] === 'object');
   if (!changes.length) return <span className="text-xs text-slate-500">{details.source === 'existing_appointment_history' ? 'Imported appointment history' : details.path ? `${details.method} ${details.path} (${details.status})` : '—'}</span>;
   return <details className="text-xs"><summary className="cursor-pointer text-blue-700">View changes</summary>
+    {typeof details.reason==='string'&&<p className="mt-2 whitespace-pre-wrap break-words">Reason: {details.reason}</p>}
     {changes.map(key => <div key={key} className="mt-2"><strong className="capitalize">{key}</strong>
       {Object.entries(details[key] as Record<string, unknown>).map(([name, value]) => <p key={name}>{labels[name] || name}: {typeof value === 'boolean' ? (value ? 'Yes' : 'No') : String(value)}</p>)}
     </div>)}
@@ -34,9 +37,7 @@ export function SystemHistory() {
     }
     const controller = new AbortController(); setLoading(true); setError('');
     const params = new URLSearchParams({ page: String(page), search, action, outcome, from, to });
-    void fetch('/api/audit-logs?' + params, { signal: controller.signal }).then(async response => {
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Unable to load system history');
+    void requestJson('/api/audit-logs?' + params, { signal: controller.signal }).then(data => {
       if (controller.signal.aborted) return;
       setEntries(data.entries); setActions(data.actions); setTotal(data.total);
     }).catch(error => { if (!controller.signal.aborted) setError(error.message); })
@@ -60,7 +61,7 @@ export function SystemHistory() {
       <div className="ui-surface rounded-xl overflow-x-auto">
         <table className="w-full text-sm"><thead className="text-xs text-slate-500 bg-white/40"><tr>{['Time (Manila)','User','Action','Result','Record','IP address','Changes'].map(label => <th key={label} className="p-3 text-left whitespace-nowrap">{label}</th>)}</tr></thead>
           <tbody className="divide-y divide-slate-100">{entries.map(entry => <tr key={entry.id}>
-            <td className="p-3 whitespace-nowrap">{new Date(entry.timestamp).toLocaleString('en-PH', { timeZone: 'Asia/Manila' })}</td>
+            <td className="p-3 whitespace-nowrap">{formatBusinessTimestamp(entry.timestamp)}</td>
             <td className="p-3">{entry.actorName}<p className="text-xs text-slate-500 capitalize">{entry.actorRole}</p></td>
             <td className="p-3 capitalize whitespace-nowrap">{actionLabel(entry.action)}</td>
             <td className="p-3"><span className={'text-xs px-2 py-1 rounded-full capitalize ' + (entry.outcome === 'success' ? 'bg-emerald-50 text-emerald-700' : entry.outcome === 'denied' ? 'bg-amber-50 text-amber-700' : 'bg-red-50 text-red-700')}>{entry.outcome}</span></td>

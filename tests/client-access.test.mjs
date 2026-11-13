@@ -45,7 +45,7 @@ test('Client API forwards the authenticated identity for state, availability, sa
     assert.equal((await post('/api/availability',{})).status,200);
     assert.equal((await post('/api/appointments',{})).status,201);
     assert.equal((await post('/api/appointments/own/cancel',{})).status,200);
-    for(const action of ['complete','approve','decline'])assert.equal((await post('/api/appointments/own/'+action,{})).status,403);
+    for(const action of ['complete','approve','decline','no-show'])assert.equal((await post('/api/appointments/own/'+action,{})).status,403);
     assert.equal((await fetch(base+'/api/audit-logs')).status,403);
   });
   assert.deepEqual(calls.map(call=>call[0]),['state','availability','save','action']);

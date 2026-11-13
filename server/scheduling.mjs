@@ -12,14 +12,17 @@ export function validateSchedule(input){
  return Object.fromEntries(Object.keys(scheduleDefaults).map(k=>[k,input[k]]));
 }
 export function schedulingStore(query,transaction,audit){
- const get=async id=>{const rows=await query('SELECT data FROM executive_schedules WHERE executive_id=?',[id]);return rows.length?{...scheduleDefaults,...parseDatabaseJson(rows[0].data)}:structuredClone(scheduleDefaults);};
+ const get=async id=>{const rows=await query('SELECT data FROM executive_schedules WHERE executive_id=?',[id]);return {...structuredClone(scheduleDefaults),revision:0,...(rows.length?parseDatabaseJson(rows[0].data):{})};};
  return {get,
   async list(user){const execs=user?.role==='executive'?await query('SELECT id,name FROM executives WHERE id=?',[user.executiveId||null]):await query('SELECT id,name FROM executives ORDER BY id');return Promise.all(execs.map(async e=>({...e,policy:await get(e.id)})));},
   async save(id,input,user,meta){return transaction(async()=>{
    if(user.role!=='admin'&&(user.role!=='executive'||user.executiveId!==id))fail('You cannot change this executive schedule',403);
    if(!(await query('SELECT id FROM executives WHERE id=?',[id])).length)fail('Executive not found',404);
    const policy=validateSchedule(input);
-   const existing=await query("SELECT data FROM appointments WHERE executive_id=? AND date>=? AND status NOT IN ('completed','cancelled') ORDER BY date,start_min",[id,new Date(Date.now()+8*3600000).toISOString().slice(0,10)]);
+   const current=await get(id);
+   if(!Number.isSafeInteger(input.revision)||input.revision!==current.revision)fail('Availability has changed since you opened it. Load the latest saved availability and review it before saving.',409);
+   policy.revision=current.revision+1;
+   const existing=await query("SELECT data FROM appointments WHERE executive_id=? AND date>=? AND status NOT IN ('completed','cancelled','no-show') ORDER BY date,start_min",[id,new Date(Date.now()+8*3600000).toISOString().slice(0,10)]);
    let previous=null;
    for(const row of existing){const a=parseDatabaseJson(row.data);try{checkSchedule(a,policy);}catch{fail('Schedule would invalidate appointment '+a.id+'. Reschedule or cancel it first.',409);}if(previous&&previous.date===a.date&&minute(a.startTime)<minute(previous.startTime)+previous.duration+policy.bufferMinutes)fail('Buffer would conflict with existing appointments. Reschedule them first.',409);previous=a;}
    await query('INSERT INTO executive_schedules (executive_id,data) VALUES (?,?) ON DUPLICATE KEY UPDATE data=VALUES(data)',[id,JSON.stringify(policy)]);

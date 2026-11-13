@@ -65,7 +65,7 @@ try {
   staffApi = await request.newContext({ baseURL }); adminApi = await request.newContext({ baseURL });
   await login(staffApi, 'sarah.mitchell@meridian.com'); await login(adminApi, 'j.alderton@meridian.com');
   const policy = { ...structuredClone(scheduleDefaults), startTime: '09:00', endTime: '17:00', bufferMinutes: 15, breaks: [{ startTime: '12:00', endTime: '13:00' }], unavailableDates: [closedDate] };
-  assert.equal((await adminApi.put('/api/executive-schedules/exec-1', { data: policy })).status(), 200);
+  assert.equal((await adminApi.put('/api/executive-schedules/exec-1', { data: {...policy,revision:(await (await adminApi.get('/api/executive-schedules')).json()).schedules.find(row=>row.id==='exec-1').policy.revision} })).status(), 200);
   assert.equal((await staffApi.post('/api/availability', { data: input('Break', { startTime: '12:00' }) })).status(), 409);
   assert.equal((await staffApi.post('/api/appointments', { data: input('Break', { startTime: '12:00' }) })).status(), 409);
   assert.equal((await staffApi.post('/api/availability', { data: input('Closed', { date: closedDate }) })).status(), 409);
@@ -96,7 +96,7 @@ try {
   assert.equal((await act(completed.body.appointment, 'complete')).status, 409);
   clock = morning;
   const pendingPolicy = { ...structuredClone(scheduleDefaults), requireApproval: true };
-  assert.equal((await adminApi.put('/api/executive-schedules/exec-2', { data: pendingPolicy })).status(), 200);
+  assert.equal((await adminApi.put('/api/executive-schedules/exec-2', { data: {...pendingPolicy,revision:(await (await adminApi.get('/api/executive-schedules')).json()).schedules.find(row=>row.id==='exec-2').policy.revision} })).status(), 200);
   const pending = await create('QA approval protection', { executiveId: 'exec-2', date, startTime: '09:30' });
   assert.equal(pending.status, 'pending'); clock = Date.parse(date + 'T10:00:00+08:00');
   assert.equal((await act(pending, 'complete')).status, 409); clock = morning;
@@ -196,14 +196,14 @@ try {
   pass('A failed availability request keeps review disabled and can recover through an explicit retry');
 
   const changedPolicy = { ...policy, breaks: [...policy.breaks, { startTime: '16:00', endTime: '16:30' }] };
-  assert.equal((await adminApi.put('/api/executive-schedules/exec-1', { data: changedPolicy })).status(), 200);
+  assert.equal((await adminApi.put('/api/executive-schedules/exec-1', { data: {...changedPolicy,revision:(await (await adminApi.get('/api/executive-schedules')).json()).schedules.find(row=>row.id==='exec-1').policy.revision} })).status(), 200);
   await page.getByRole('button', { name: 'Continue to Review', exact: true }).click();
   await page.getByRole('button', { name: 'Confirm Appointment', exact: true }).click();
   await expect(page.getByRole('alert').filter({ hasText: 'Appointment overlaps an executive break' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Continue to Review', exact: true })).toBeDisabled();
   const unsaved = (await (await staffApi.get('/api/state')).json()).appointments.filter(appointment => appointment.clientName === 'QA browser booking');
   assert.equal(unsaved.length, 0);
-  assert.equal((await adminApi.put('/api/executive-schedules/exec-1', { data: policy })).status(), 200);
+  assert.equal((await adminApi.put('/api/executive-schedules/exec-1', { data: {...policy,revision:(await (await adminApi.get('/api/executive-schedules')).json()).schedules.find(row=>row.id==='exec-1').policy.revision} })).status(), 200);
   pass('A policy changed after verification is checked again at confirmation and prevents saving');
 
   await page.unroute('**/api/availability');

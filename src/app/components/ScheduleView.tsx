@@ -25,7 +25,7 @@ const dateString = (date: Date) => `${date.getFullYear()}-${String(date.getMonth
 const timeLabel = (time: string) => { const [hour, minutes] = time.split(':').map(Number); return `${hour % 12 || 12}:${String(minutes).padStart(2, '0')} ${hour >= 12 ? 'PM' : 'AM'}`; };
 const statusClasses: Record<string, string> = {
   pending: 'border-l-amber-400 bg-amber-50 text-amber-900', confirmed: 'border-l-emerald-500 bg-emerald-50 text-emerald-900',
-  rescheduled: 'border-l-blue-500 bg-blue-50 text-blue-900', completed: 'border-l-slate-400 bg-slate-100 text-slate-700', cancelled: 'border-l-red-400 bg-red-50 text-red-800',
+  rescheduled: 'border-l-blue-500 bg-blue-50 text-blue-900', completed: 'border-l-slate-400 bg-slate-100 text-slate-700', cancelled: 'border-l-red-400 bg-red-50 text-red-800', 'no-show':'border-l-rose-500 bg-rose-50 text-rose-800',
 };
 const restrictionLabels: Record<string, string> = { break: 'Break', buffer: 'Buffer', 'working-hours': 'Outside hours', 'office-hours': 'Outside hours', 'unavailable-date': 'Unavailable', 'non-working-day': 'Closed', past: 'Past', loading: 'Loading', unknown: 'Unavailable' };
 
