@@ -21,7 +21,9 @@
     "test:reliability": "node --env-file-if-exists=.env.local qa/reliability.mjs",
     "test:workflow-fixes": "node --env-file-if-exists=.env.local qa/workflow-fixes.mjs",
     "test:outcomes": "node --env-file-if-exists=.env.local qa/appointment-outcomes.mjs",
-    "test:defects": "node --env-file-if-exists=.env.local qa/defect-regressions.mjs"
+    "test:defects": "node --env-file-if-exists=.env.local qa/defect-regressions.mjs",
+    "preview:emails": "node qa/email-template-preview.mjs",
+    "test:email-templates": "node --env-file-if-exists=.env.local qa/email-template-delivery.mjs"
   },
   "dependencies": {
     "@emotion/react": "11.14.0",

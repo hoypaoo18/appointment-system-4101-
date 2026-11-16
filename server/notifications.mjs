@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { smtpStatus, mailTransport, mailError } from './mail.mjs';
 import { parseDatabaseJson } from './db-json.mjs';
 import { businessDate } from '../shared/appointment-rules.mjs';
+import { renderAppointmentEmail, snapshotAppointmentEmail } from './appointment-email.mjs';
 export const notificationDefaults = { confirmations:true, rescheduling:true, cancellations:true, reminders:false, conflicts:true };
 export const emailConfigured = () => smtpStatus().configured;
 export function notificationStore(query, transaction, audit = { record: async () => {} }) {
@@ -30,11 +31,12 @@ export function notificationStore(query, transaction, audit = { record: async ()
     const eventKey=`${appointment.id}:${action}:${appointment.updatedAt}`;
     const title=action==='reminder'?'Upcoming appointment reminder':`Appointment ${action}`;
     const body=`${appointment.clientName}: ${appointment.purpose}. ${appointment.date} at ${appointment.startTime} (Asia/Manila), ${appointment.duration} minutes.`;
+    const executiveName=(await query('SELECT name FROM executives WHERE id=?',[appointment.executiveId]))[0]?.name||'';
     for(const user of users){
       if(onlyUserId && user.id!==onlyUserId)continue;
       if(!(await preferences(user.id))[key])continue;
       const id='NTF-'+randomUUID();
-      const inserted=await query('INSERT IGNORE INTO notifications (id,user_id,appointment_id,event_key,occurred_at,data) VALUES (?,?,?,?,?,?)',[id,user.id,appointment.id,eventKey,new Date().toISOString(),JSON.stringify({appointmentId:appointment.id,action,title,body,version:appointment.updatedAt})]);
+      const inserted=await query('INSERT IGNORE INTO notifications (id,user_id,appointment_id,event_key,occurred_at,data) VALUES (?,?,?,?,?,?)',[id,user.id,appointment.id,eventKey,new Date().toISOString(),JSON.stringify({appointmentId:appointment.id,action,title,body,version:appointment.updatedAt,email:snapshotAppointmentEmail(appointment,user,executiveName)})]);
       if(inserted.affectedRows)await query('INSERT INTO notification_outbox (id,recipient) VALUES (?,?)',[id,user.email]);
     }
   }
@@ -79,7 +81,7 @@ export function notificationStore(query, transaction, audit = { record: async ()
           const a=await query('SELECT status,data FROM appointments WHERE id=?',[row.appointment_id]);
           if(!a.length||['completed','cancelled'].includes(a[0].status)||parseDatabaseJson(a[0].data).updatedAt!==message.version||Date.parse(`${parseDatabaseJson(a[0].data).date}T${parseDatabaseJson(a[0].data).startTime}:00+08:00`)<=Date.now()){await skip(row,'RECIPIENT_OR_EVENT_INELIGIBLE');continue;}
         }
-        await transport.sendMail({from:process.env.SMTP_FROM,to:row.recipient,subject:message.title,text:message.body,messageId:`<${row.id}@appointment.local>`});
+        await transport.sendMail({from:process.env.SMTP_FROM,to:row.recipient,...renderAppointmentEmail(message),messageId:`<${row.id}@appointment.local>`});
         accepted=true;
         await query("UPDATE notification_outbox SET status='sent',sent_at=?,last_error=NULL,lease_until=0 WHERE id=?",[new Date().toISOString(),row.id]);
         await recordDelivery(row,'sent');

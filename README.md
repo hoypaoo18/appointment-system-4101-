@@ -147,6 +147,8 @@ Restart the server, sign in as **Admin**, and open **Email Delivery → Test SMT
 
 Email verification remains optional. To require it, set `REQUIRE_CLIENT_EMAIL_VERIFICATION=true` and restart; clients without verified email addresses will then need to verify before signing in. See [client booking and verification](docs/CLIENT-BOOKING.md) for the complete flow.
 
+Appointment emails include a Meridian logo and concise HTML/plain-text templates. Run `npm.cmd run preview:emails` for offline samples; see [email template documentation](docs/EMAIL-TEMPLATES.md). Existing SMTP configuration is unchanged.
+
 ## Build and checks
 
 ```powershell
