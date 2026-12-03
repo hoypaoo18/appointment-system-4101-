@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
+import {createServer} from 'node:http';
+import {fileURLToPath} from 'node:url';
 import net from 'node:net';
 import {readFile,mkdir,writeFile} from 'node:fs/promises';
 import mysql from 'mysql2/promise';
 import {openDatabase,today} from '../server/database.mjs';
+import {webHandler} from '../server/web-handler.mjs';
+import {chromium,expect} from '@playwright/test';
 
 // Isolated schema and loopback SMTP only. Never deliver to external recipients.
 const originalName=process.env.DB_NAME,name='appointment_qa_'+randomUUID().replaceAll('-','');
@@ -13,7 +17,7 @@ Object.assign(process.env,{APP_ENV:'test',NODE_ENV:'development',DB_NAME:name,RE
 for(const key of ['SMTP_HOST','SMTP_PORT','SMTP_SECURE','SMTP_USER','SMTP_PASSWORD','SMTP_FROM'])delete process.env[key];
 const output=new URL('./evidence-email-templates/',import.meta.url),messages=[],sockets=new Set(),checks=[];
 const pass=message=>{checks.push(message);console.log('PASS: '+message);};
-let admin,database,smtp,created=false;
+let admin,database,smtp,server,browser,created=false;
 try{
  await mkdir(output,{recursive:true});admin=await mysql.createConnection(config);assert.equal((await admin.query('SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=?',[name]))[0].length,0);created=true;
  const seed=JSON.parse(await readFile(new URL('../server/seed.json',import.meta.url),'utf8'));database=await openDatabase({database:name,seed:{...seed,INITIAL_APPOINTMENTS:[],INITIAL_ACTIVITY:[]}});await admin.changeUser({database:name});
@@ -39,7 +43,7 @@ try{
  let appointment=await save(input);appointment=await action(appointment,'approve');appointment=await action(appointment,'reschedule',{date:nextDate,startTime:'11:00',duration:45,reason:'Updated meeting schedule'},assistant);
  assert.equal(appointment.status,'pending');await database.notifications.tick();assert.equal(messages.length,12);
  const clientMail=messages.filter(message=>message.to.includes('<'+client.email+'>'));assert.equal(clientMail.length,3);
- const readable=clientMail.map(message=>message.raw.replace(/=\r\n/g,'')),confirmed=readable.find(raw=>raw.includes('Your appointment is confirmed')),firstRequest=readable.find(raw=>raw.includes('Your request has been received')&&raw.includes('10:00 AM')),movedRequest=readable.find(raw=>raw.includes('Your request has been received')&&raw.includes('11:00 AM'));
+ const readable=clientMail.map(message=>message.raw.replace(/=\r\n/g,'')),confirmed=readable.find(raw=>raw.includes('Your appointment is confirmed')),firstRequest=readable.find(raw=>raw.includes('Your request has been received')&&raw.includes('10:00 AM')),movedRequest=readable.find(raw=>raw.includes('We received your request to change the schedule')&&raw.includes('11:00 AM'));
  assert.ok(confirmed);assert.ok(firstRequest);assert.ok(movedRequest);assert.ok(!firstRequest.includes('11:00 AM'));assert.ok(!confirmed.includes('11:00 AM'));
  for(const message of messages){assert.match(message.raw,/Content-Type: text\/plain/);assert.match(message.raw,/Content-Type: text\/html/);assert.match(message.raw,/Content-Type: image\/png/);assert.match(message.raw,/Content-ID: <meridian-mark@appointment.local>/);assert.ok(!message.raw.includes('Internal notes must not appear'));}
  assert.ok(!messages.some(message=>message.to.some(address=>/robert\.hargrove|victoria\.santos/.test(address))));
@@ -61,8 +65,67 @@ try{
  assert.ok(messages.at(-1).raw.replace(/=\r\n/g,'').includes('Previously queued appointment summary'));assert.match(messages.at(-1).raw,/Content-Type: image\/png/);
  const states=(await admin.query('SELECT status FROM notification_outbox'))[0];assert.ok(states.every(row=>row.status==='sent'));
  pass('Legacy queued messages still send with the shared branded layout and logo; every captured delivery is marked Sent');
- await writeFile(new URL('confirmed.eml',output),clientMail.find(message=>message.raw.replace(/=\r\n/g,'').includes('Your appointment is confirmed')).raw);await writeFile(new URL('results.json',output),JSON.stringify({passed:true,checks,capturedMessages:messages.length,externalMessagesSent:0},null,2));
+ await writeFile(new URL('confirmed.eml',output),clientMail.find(message=>message.raw.replace(/=\r\n/g,'').includes('Your appointment is confirmed')).raw);
+ server=createServer(webHandler(database,fileURLToPath(new URL('../dist/',import.meta.url))));
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+ const base='http://127.0.0.1:'+server.address().port;
+ const post=(path,data)=>fetch(base+'/api/auth/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+ browser=await chromium.launch({headless:true,channel:'chrome'});
+ const context=await browser.newContext({viewport:{width:390,height:844}});
+ let page=await context.newPage();
+ const errors=[];
+ page.on('pageerror',error=>errors.push(error.message));
+ await page.goto(base);
+ await page.getByRole('button',{name:'Forgot password?',exact:true}).click();
+ await page.getByLabel('Client email').fill(client.email);
+ const requested=page.waitForResponse(response=>response.url().endsWith('/api/auth/forgot-password'));
+ await page.getByRole('button',{name:'Send reset link'}).click();
+ const accepted=await requested;
+ assert.equal(accepted.status(),202);
+ const generic=await accepted.json();
+ await expect(page.getByRole('status').filter({hasText:'If an eligible client account'})).toBeVisible();
+ const other=await post('forgot-password',{email:'unknown@example.test'});
+ const staff=await post('forgot-password',{email:assistant.email});
+ for(const reply of [other,staff]){assert.equal(reply.status,202);assert.deepEqual(await reply.json(),generic);}
+ const resetMail=()=>messages.filter(message=>message.raw.includes('Subject: Reset your Meridian password'));
+ await expect.poll(()=>resetMail().length).toBe(1);
+ const raw=resetMail()[0].raw.replace(/=\r\n/g,'').replaceAll('=3D','=');
+ assert.deepEqual(resetMail()[0].to,['<'+client.email+'>']);
+ const link=raw.match(/http:\/\/127\.0\.0\.1:\d+\/#reset=[a-f0-9]{64}/)?.[0];
+ assert.ok(link?.startsWith(base+'/#reset='));
+ const token=link.split('=')[1];
+ const [tokens]=await admin.query('SELECT token_hash FROM password_reset_tokens WHERE user_id=?',[client.id]);
+ assert.equal(tokens.length,1);assert.notEqual(tokens[0].token_hash,token);
+ await admin.query('UPDATE password_reset_tokens SET expires_at=1 WHERE user_id=?',[client.id]);
+ const password='UpdatedTemplateClient123!';
+ assert.equal((await post('reset-password',{token,password})).status,400);
+ await admin.query('UPDATE password_reset_tokens SET expires_at=? WHERE user_id=?',[Date.now()+60000,client.id]);
+ const linkPage=await page.context().newPage();
+ linkPage.on('pageerror',error=>errors.push(error.message));
+ page=linkPage;
+ await page.goto(link);
+ await expect(page.getByRole('dialog',{name:'Choose a new password'})).toBeVisible();
+ await page.getByLabel('New password',{exact:true}).fill(password);
+ await page.getByLabel('Confirm new password',{exact:true}).fill(password+'Mismatch');
+ await page.getByRole('button',{name:'Reset password',exact:true}).click();
+ await expect(page.getByRole('alert')).toHaveText('Passwords do not match.');
+ await page.getByLabel('Confirm new password',{exact:true}).fill(password);
+ await page.getByRole('button',{name:'Reset password',exact:true}).click();
+ await expect(page.getByRole('status').filter({hasText:'Password updated. Sign in'})).toBeVisible();
+ assert.equal(new URL(page.url()).hash,'');
+ assert.equal(await database.accounts.session(registration.token),null);
+ assert.equal((await post('reset-password',{token,password})).status,400);
+ assert.equal((await post('login',{email:client.email,password:'TemplateClientPass123!'})).status,401);
+ await page.getByLabel('Email',{exact:true}).fill(client.email);
+ await page.getByLabel('Password',{exact:true}).fill(password);
+ await page.getByRole('button',{name:'Sign In',exact:true}).click();
+ await expect(page.getByRole('heading',{name:/Good morning/})).toBeVisible();
+ assert.deepEqual(errors,[]);
+ pass('Forgot Password round trip through browser and local SMTP; generic responses, hashed and expiring single-use token, old session revoked');
+ await writeFile(new URL('results.json',output),JSON.stringify({passed:true,checks,capturedMessages:messages.length,externalMessagesSent:0},null,2));
 }finally{
+ if(browser)await browser.close();
+ if(server){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
  for(const socket of sockets)socket.destroy();if(smtp)await new Promise(resolve=>smtp.close(resolve));if(database)await database.close();
  if(admin){try{if(created&&/^appointment_qa_[a-f0-9]{32}$/.test(name)&&name!==originalName)await admin.query('DROP DATABASE IF EXISTS '+mysql.escapeId(name));}finally{await admin.end();}}
 }

@@ -24,7 +24,7 @@ export function notificationStore(query, transaction, audit = { record: async ()
     const page=rows.slice(0,50),last=page.at(-1);
     return {entries:page.map(r=>({id:r.id,timestamp:r.occurred_at,readAt:r.read_at,...parseDatabaseJson(r.data)})),unread:Number(count[0].count),hasMore:rows.length>50,nextCursor:rows.length>50?Buffer.from(JSON.stringify({time:last.occurred_at,id:last.id})).toString('base64url'):null,emailConfigured:emailConfigured()};
   };
-  async function event(appointment, action, onlyUserId = null) {
+  async function event(appointment, action, onlyUserId = null, { scheduleChange = false } = {}) {
     const key={pending:'confirmations',confirmed:'confirmations',updated:'confirmations',rescheduled:'rescheduling',cancelled:'cancellations',reminder:'reminders',conflict:'conflicts'}[action];
     if(!key)return;
     const users=await query("SELECT id,name,email,role,executive_id FROM users WHERE active=1 AND (role IN ('assistant','admin') OR (role='executive' AND executive_id=?) OR (role='client' AND id=?))",[appointment.executiveId,appointment.clientUserId||null]);
@@ -36,7 +36,9 @@ export function notificationStore(query, transaction, audit = { record: async ()
       if(onlyUserId && user.id!==onlyUserId)continue;
       if(!(await preferences(user.id))[key])continue;
       const id='NTF-'+randomUUID();
-      const inserted=await query('INSERT IGNORE INTO notifications (id,user_id,appointment_id,event_key,occurred_at,data) VALUES (?,?,?,?,?,?)',[id,user.id,appointment.id,eventKey,new Date().toISOString(),JSON.stringify({appointmentId:appointment.id,action,title,body,version:appointment.updatedAt,email:snapshotAppointmentEmail(appointment,user,executiveName)})]);
+      const email = snapshotAppointmentEmail(appointment,user,executiveName);
+      if (scheduleChange && action === 'pending') email.scheduleChange = true;
+      const inserted=await query('INSERT IGNORE INTO notifications (id,user_id,appointment_id,event_key,occurred_at,data) VALUES (?,?,?,?,?,?)',[id,user.id,appointment.id,eventKey,new Date().toISOString(),JSON.stringify({appointmentId:appointment.id,action,title,body,version:appointment.updatedAt,email})]);
       if(inserted.affectedRows)await query('INSERT INTO notification_outbox (id,recipient) VALUES (?,?)',[id,user.email]);
     }
   }

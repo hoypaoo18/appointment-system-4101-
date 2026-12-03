@@ -10,7 +10,7 @@ test('The actual approval transaction rejects elapsed starts and a start crossed
   const reset=()=>{record={id:'test',executiveId:'exec-1',date:'2030-01-08',startTime:'10:00',duration:30,status:'pending',clientName:'QA',clientOrg:'QA',clientEmail:'qa@example.test',clientPhone:'09171234567',purpose:'QA',notes:'',updatedAt:new Date(start-1000).toISOString()};writes=0;now=start-1;crossStart=false;};
   const execute=async(sql,params=[])=>{
     let result=[];
-    if(sql.startsWith('SELECT version FROM migrations'))result=Array.from({length:9},(_,index)=>({version:index+1}));
+    if(sql.startsWith('SELECT version FROM migrations'))result=Array.from({length:10},(_,index)=>({version:index+1}));
     else if(sql.startsWith('SELECT data FROM appointments WHERE id'))result=[{data:JSON.stringify(record)}];
     else if(sql.startsWith('SELECT data FROM executive_schedules'))result=[{data:JSON.stringify(scheduleDefaults)}];
     else if(sql.startsWith('SELECT id FROM executives'))result=[{id:'exec-1'}];

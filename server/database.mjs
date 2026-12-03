@@ -103,7 +103,8 @@ export async function openDatabase(options = {}) {
       if(!columns[0]?.COLUMN_TYPE.includes("'no-show'"))await query("ALTER TABLE appointments MODIFY COLUMN status ENUM('pending','confirmed','rescheduled','completed','cancelled','no-show') NOT NULL");
       await query('INSERT IGNORE INTO migrations VALUES (9)');
     }
-    if (!initialize && (await query('SELECT version FROM migrations WHERE version IN (1,2,3,4,5,6,7,8,9)')).length !== 9) throw new Error('Run db:deploy before starting production');
+    if (initialize) await query('INSERT IGNORE INTO migrations VALUES (10)');
+    if (!initialize && (await query('SELECT version FROM migrations WHERE version IN (1,2,3,4,5,6,7,8,9,10)')).length !== 10) throw new Error('Run db:deploy before starting production');
     const notificationTimer=setInterval(()=>void notifications.tick().catch(()=>console.error('Notification worker failed; will retry')),Math.max(1000,Number(process.env.NOTIFICATION_INTERVAL_MS)||10000));
     notificationTimer.unref();
     const get = async id => {
@@ -198,12 +199,13 @@ export async function openDatabase(options = {}) {
           }
           await validate(a,old,meta.user);
           const policy=await scheduling.get(a.executiveId);
-          if(!old||old.executiveId!==a.executiveId||old.date!==a.date||old.startTime!==a.startTime||old.duration!==a.duration){if(requiresAppointmentApproval(a,policy))a.status='pending';}
+          const scheduleChange = Boolean(old && (old.executiveId!==a.executiveId || old.date!==a.date || old.startTime!==a.startTime || old.duration!==a.duration));
+          if ((!old || scheduleChange) && requiresAppointmentApproval(a,policy)) a.status='pending';
           if (old) await write(a); else await insert(a);
           if (!old && meta.user?.role === 'client') await query('INSERT INTO client_appointments (appointment_id,user_id) VALUES (?,?)', [a.id,meta.user.id]);
           await log(a, old ? 'updated' : 'created', actor);
           if (!old && a.status==='confirmed') await log(a, 'confirmed', actor);
-          await notifications.event(a,a.status==='pending'?'pending':old?'updated':'confirmed');
+          await notifications.event(a,a.status==='pending'?'pending':old?'updated':'confirmed',null,{scheduleChange});
           await audit.record({ ...meta, actorName: actor, action: old ? 'appointment.updated' : 'appointment.created', entityType: 'appointment', entityId: a.id, details: { before: old ? { date: old.date, startTime: old.startTime, duration: old.duration, executiveId: old.executiveId, status: old.status } : null, after: { date: a.date, startTime: a.startTime, duration: a.duration, executiveId: a.executiveId, status: a.status } } });
           return { appointment: a, ...await state(meta.user) };
         });
@@ -248,7 +250,7 @@ export async function openDatabase(options = {}) {
           } else fail('Unknown action', 404);
           const outcomeReason=action==='no-show'?a.noShowReason:action==='reschedule'?a.rescheduleReason:a.cancellationReason;
           await write(a); await log(a, a.status, actor, action==='reschedule'?`Moved from ${old.date} ${old.startTime} to ${a.date} ${a.startTime}${outcomeReason?'. Reason: '+outcomeReason:''}`:outcomeReason);
-          await notifications.event(a,a.status);
+          await notifications.event(a,a.status,null,{scheduleChange:action==='reschedule'});
           await audit.record({ ...meta, actorName: actor, action: 'appointment.' + a.status, entityType: 'appointment', entityId: a.id, details: { before: { date: old.date, startTime: old.startTime, duration: old.duration, status: old.status }, after: { date: a.date, startTime: a.startTime, duration: a.duration, status: a.status }, ...(outcomeReason?{reason:outcomeReason}:{}) } });
           return { appointment: a, ...await state(meta.user) };
         });

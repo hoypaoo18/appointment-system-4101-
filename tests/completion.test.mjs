@@ -12,7 +12,7 @@ test('The actual completion action rejects early completion and retains approval
   let record = { ...original }, database;
   const execute = async (sql, params = []) => {
     let result = { affectedRows: 1 };
-    if (sql.startsWith('SELECT version FROM migrations')) result = [1, 2, 3, 4, 5, 6, 7, 8, 9].map(version => ({ version }));
+    if (sql.startsWith('SELECT version FROM migrations')) result = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(version => ({ version }));
     else if (sql.startsWith('SELECT data FROM executive_schedules')) result = [{ data: JSON.stringify(policy) }];
     else if (sql.startsWith('SELECT data FROM appointments WHERE id')) result = [{ data: JSON.stringify(record) }];
     else if (sql.startsWith('UPDATE appointments SET')) record = JSON.parse(params[5]);

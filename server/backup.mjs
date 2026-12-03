@@ -41,6 +41,8 @@ if(mode==='backup'){
   await run('mysql',[...baseArgs,target],file);
   // A recovered instance must require fresh logins.
   await db.query('DELETE FROM '+mysql.escapeId(target)+'.sessions');
+  const [resetTables]=await db.query("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME='password_reset_tokens'",[target]);
+  if(resetTables.length)await db.query('DELETE FROM '+mysql.escapeId(target)+'.password_reset_tokens');
   await db.query("UPDATE "+mysql.escapeId(target)+".notification_outbox SET status='skipped' WHERE status<>'sent'");
   const [rows]=await db.query('SELECT COUNT(*) AS count FROM '+mysql.escapeId(target)+'.appointments');
   console.log('Restored '+rows[0].count+' appointments into '+target+'. Change DB_NAME only after verifying this database.');
