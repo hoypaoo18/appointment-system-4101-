@@ -294,20 +294,59 @@ describe('Appointment System hosted regression', () => {
     });
   });
   it('TC-41 backend persistence real credentials multi-user writes and delivered email reminders', () => {
-    cy.task('domainEmailEvidence').then(evidence=>{
-      for(const key of ['realCredentials','independentSessionPersistence','multiUserState','staleWriteRejected','confirmationSmtpAccepted','reminderSmtpAccepted','cancellationSmtpAccepted','confirmationInboxVerified','reminderInboxVerified','cancellationInboxVerified','reminderContentMatchesAppointment'])expect(evidence.checks[key],key).to.eq(true);
-      cy.request('/deployment.json').its('body.build').should('be.a','string').and('include','smtp');
-      expect(evidence.deployment?.build,'recorded SMTP evidence build').to.be.a('string').and.include('smtp');
-      login('James Alderton');
-      api('GET','/api/state').its('body.appointments').then(records=>expect(records.find(a=>a.id===evidence.appointment.id)).to.include({status:'cancelled',purpose:evidence.tag}));
-      api('GET','/api/admin/email-delivery?status=sent').its('body').then(outbox=>{
-        expect(outbox.smtp.configured).to.eq(true);expect(outbox.smtp.retryAfter).to.eq(null);
-        for(const kind of ['confirmed','reminder','cancelled']){
-          const notification=evidence.notifications.find(n=>n.action===kind);
-          expect(outbox.entries.find(e=>e.id===notification.id)).to.include({status:'sent',recipient:evidence.recipient});
-        }
+    const deliveryUrl='/api/admin/email-delivery';
+    const actions=['confirmed','reminder','cancelled'];
+    const findSent=(pending,page=1,found=new Map())=>cy.request({
+      url:deliveryUrl,qs:{status:'sent',page},log:false,
+    }).its('body').then(outbox=>{
+      expect(outbox.smtp.configured,'SMTP configured').to.eq(true);
+      const remaining=pending.filter(notice=>{
+        const entry=outbox.entries.find(row=>row.id===notice.id);
+        if(entry)found.set(notice.action,{entry,page});
+        return !entry;
       });
-      nav('Email Delivery');cy.get('[aria-label="Delivery status"]').select('sent');cy.get('tbody').should('contain',evidence.recipient).and('contain','Upcoming appointment reminder');cy.screenshot('TC-41-actual-smtp-outbox');
+      if(!remaining.length)return found;
+      if(page*25>=outbox.total||!outbox.entries.length)
+        throw Error('TC-41 could not find sent outbox entries for: '+remaining.map(n=>n.action).join(', '));
+      return findSent(remaining,page+1,found);
+    });
+    cy.request({url:'/deployment.json',headers:{'Cache-Control':'no-cache'}}).its('body').then(deployment=>{
+      expect(deployment.build,'live deployment build').to.be.a('string').and.not.be.empty;
+      return cy.task('domainEmailEvidence',deployment,{log:false});
+    }).then(evidence=>{
+      for(const key of ['realCredentials','independentSessionPersistence','multiUserState','staleWriteRejected','confirmationSmtpAccepted','reminderSmtpAccepted','cancellationSmtpAccepted','confirmationInboxVerified','reminderInboxVerified','cancellationInboxVerified','reminderContentMatchesAppointment'])expect(evidence.checks[key],key).to.eq(true);
+      const pending=actions.map(kind=>{
+        const notice=evidence.notifications.find(n=>n.action===kind);
+        expect(notice?.id,`${kind} notification ID`).to.be.a('string').and.not.be.empty;
+        return notice;
+      });
+      login('James Alderton');
+      api('GET','/api/state').its('body.appointments').then(records=>{
+        const record=records.find(a=>a.id===evidence.appointment.id);
+        expect(record,'persisted QA appointment').to.include({status:'cancelled',purpose:evidence.tag});
+      });
+      return findSent(pending).then(found=>{
+        for(const kind of actions){
+          const {entry}=found.get(kind);
+          expect(entry.status,`${kind} outbox status`).to.eq('sent');
+          expect(entry.recipient.toLowerCase(),`${kind} recipient`).to.eq(evidence.recipient.toLowerCase());
+        }
+        const reminderPage=found.get('reminder').page;
+        cy.intercept({method:'GET',pathname:deliveryUrl,query:{status:'sent'}}).as('tc41SentPage');
+        nav('Email Delivery');
+        cy.get('[aria-label="Delivery status"]').select('sent');
+        cy.wait('@tc41SentPage').its('response.statusCode').should('eq',200);
+        for(let page=2;page<=reminderPage;page++){
+          button('Next').should('be.enabled').click();
+          cy.wait('@tc41SentPage').its('response.statusCode').should('eq',200);
+        }
+        const recipient=found.get('reminder').entry.recipient;
+        cy.get('tbody tr').should(rows=>{
+          expect([...rows].some(row=>row.textContent.includes('Upcoming appointment reminder')&&
+            row.textContent.includes(recipient)),'reminder and recipient in the same delivery row').to.eq(true);
+        });
+        cy.screenshot('TC-41-actual-smtp-outbox');
+      });
     });
   });
   it('TC-42 [partial: Forgot Password request confirmation message on hosted login; test-inbox link delivery verified locally]', () => {

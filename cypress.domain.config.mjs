@@ -33,13 +33,35 @@ export default defineConfig({
           if (actualHash !== verification.sha256) throw Error('Deployment archive changed after validation');
           return verification;
         },
-        async domainEmailEvidence() {
+        async domainEmailEvidence(deployment) {
           const directory=path.resolve('outputs');
-          const latest=readdirSync(directory).filter(name=>/^QA-SMTP-\d+$/.test(name)).sort().at(-1);
-          if(!latest)throw Error('Run the authorized QA email workflow before closing TC-41.');
-          const folder=path.join(directory,latest),record=JSON.parse(readFileSync(path.join(folder,'email-evidence.json'),'utf8'));
-          if(record.status!=='verified'||!record.inboxVerified||Date.now()-Date.parse(record.inboxVerifiedUtc)>6*3600000)throw Error('Fresh inbox verification is required for TC-41.');
-          for(const file of ['email-evidence.json','inbox-qa-results.png','inbox-reminder.png','inbox-reminder-schedule.png','inbox-qa-observation.txt'])await copyFile(path.join(folder,file),path.join(process.env.SQA_DOMAIN_OUTPUT,file));
+          const target='https://appointment.servease-portal.com';
+          const explicit=process.env.SQA_DOMAIN_EMAIL_EVIDENCE;
+          const folders=explicit?[path.resolve(explicit)]:existsSync(directory)
+            ?readdirSync(directory).filter(name=>/^QA-SMTP-\d+$/.test(name)).sort().reverse().map(name=>path.join(directory,name))
+            :[];
+          const attachments=['email-evidence.json','inbox-qa-results.png','inbox-reminder.png','inbox-reminder-schedule.png','inbox-qa-observation.txt'];
+          const invalid=[];
+          let selected;
+          for(const folder of folders) {
+            const missing=attachments.find(file=>!existsSync(path.join(folder,file)));
+            if(missing){invalid.push(`${path.basename(folder)}: missing ${missing}`);continue;}
+            let record;
+            try{record=JSON.parse(readFileSync(path.join(folder,'email-evidence.json'),'utf8').replace(/^\uFEFF/,''));}
+            catch{invalid.push(`${path.basename(folder)}: unreadable JSON`);continue;}
+            const age=Date.now()-Date.parse(record?.inboxVerifiedUtc);
+            if(record?.status!=='verified'||record.inboxVerified!==true||!Number.isFinite(age)||age<0||age>6*3600000){
+              invalid.push(`${path.basename(folder)}: inbox verification is missing, invalid, or older than six hours`);continue;
+            }
+            if(typeof record.target!=='string'||record.target.replace(/\/$/,'')!==target||record.deployment?.build!==deployment?.build||
+               (deployment?.commit&&record.deployment?.commit!==deployment.commit)){
+              invalid.push(`${path.basename(folder)}: evidence does not match the live deployment`);continue;
+            }
+            selected={folder,record};break;
+          }
+          if(!selected)throw Error(`TC-41 needs a fresh verified inbox evidence bundle for this deployment. ${invalid[0]??'No QA-SMTP evidence folder was found. Set SQA_DOMAIN_EMAIL_EVIDENCE to the folder containing the evidence files.'}`);
+          const {folder,record}=selected;
+          for(const file of attachments)await copyFile(path.join(folder,file),path.join(process.env.SQA_DOMAIN_OUTPUT,file));
           return record;
         },
         async domainSaveSummary(tests) {
