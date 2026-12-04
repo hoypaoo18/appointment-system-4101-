@@ -18,6 +18,7 @@ import { AppointmentReference } from './components/AppointmentReference';
 import { EmailDelivery } from './components/EmailDelivery';
 import { ProfileEditor } from './components/ProfileEditor';
 import { ClientAccess } from './components/ClientAccess';
+import { PasswordRecovery } from './components/PasswordRecovery';
 import { RoleNavigation } from './components/RoleNavigation';
 import { canAccessView, activeNavigationView, pageTitle, type Role, type AppView } from '../../shared/navigation.mjs';
 import { useState, useMemo, useEffect, useRef, useId, cloneElement, isValidElement } from "react";
@@ -371,7 +372,9 @@ function RescheduleModal({ apt, appointments, onConfirm, onClose }: { apt: Appoi
 
 function LoginView({ onLogin,notice='' }: { onLogin: (user: AppUser, registered?: boolean) => void;notice?:string }) {
   const {request,active}=useRequestScope(),loginLock=useRef(false);
-  const [signInHelp,setSignInHelp]=useState(false),[configRevision,setConfigRevision]=useState(0);
+  const [resetToken,setResetToken]=useState<string|null>(()=>new URLSearchParams(window.location.hash.slice(1)).get('reset') || null);
+  const [recoveryOpen,setRecoveryOpen]=useState(resetToken!==null),[recoveryNotice,setRecoveryNotice]=useState('');
+  const [configRevision,setConfigRevision]=useState(0);
   const [clientAccess, setClientAccess] = useState<'register' | 'resend' | 'verify' | null>(() => window.location.hash.startsWith('#verify=') ? 'verify' : null);
   const [verificationRequired, setVerificationRequired] = useState<boolean | null>(null);
   const [email, setEmail] = useState("");
@@ -429,7 +432,7 @@ function LoginView({ onLogin,notice='' }: { onLogin: (user: AppUser, registered?
           <h1 className="text-2xl font-semibold text-slate-900 tracking-tight">Welcome back</h1>
           <p className="text-sm text-slate-500 mt-2">{STATIC_PREVIEW ? "Choose an account to explore the frontend preview." : "Sign in to manage your appointments."}</p>
         </div>
-        {notice&&<p role="status" className="text-sm bg-amber-50 border border-amber-200 text-amber-900 rounded-xl p-3 mb-4">{notice}</p>}
+        {(recoveryNotice||notice)&&<p role="status" className="text-sm bg-amber-50 border border-amber-200 text-amber-900 rounded-xl p-3 mb-4">{recoveryNotice||notice}</p>}
         {!STATIC_PREVIEW && <form onSubmit={signIn} className="space-y-4">
           <div>
             <label htmlFor="login-email" className="block text-sm font-medium text-slate-700 mb-1.5">Email</label>
@@ -438,7 +441,7 @@ function LoginView({ onLogin,notice='' }: { onLogin: (user: AppUser, registered?
           <div>
             <div className="flex items-center justify-between mb-1.5">
               <label htmlFor="login-password" className="block text-sm font-medium text-slate-700">Password</label>
-              <button type="button" onClick={()=>setSignInHelp(true)} className="text-xs text-blue-600 hover:underline">Need help signing in?</button>
+              <button type="button" disabled={busy} onClick={()=>setRecoveryOpen(true)} className="text-xs text-blue-600 hover:underline">Forgot password?</button>
             </div>
             <div className="login-password-control">
               <input id="login-password" required autoComplete="current-password" type={showPassword ? "text" : "password"} value={password} onChange={e => { setPassword(e.target.value); setError(""); }} placeholder="••••••••" className={inpOk} />
@@ -451,7 +454,11 @@ function LoginView({ onLogin,notice='' }: { onLogin: (user: AppUser, registered?
           <button type="submit" disabled={busy} className="ui-button-primary w-full font-semibold py-3 rounded-lg text-sm">{busy ? "Signing in…" : "Sign In"}</button>
         </form>}
         {!STATIC_PREVIEW && <div className="client-signup-links"><span>New here?</span><button type="button" disabled={busy||verificationRequired === null} onClick={() => setClientAccess('register')}>Create client account</button>{verificationRequired && <button disabled={busy} type="button" onClick={() => setClientAccess('resend')}>Resend verification</button>}</div>}
-        {signInHelp&&<AccessibleDialog title="Sign-in help" onClose={()=>setSignInHelp(false)}><div className="relative ui-surface rounded-2xl max-w-md p-6 space-y-4"><h2 className="font-semibold text-lg">Sign-in help</h2><p className="text-sm text-slate-600">Check your email address and password. If you have forgotten your password or your account is inactive, contact the appointment office or your system administrator for assistance. Self-service password recovery is not currently available.</p><button onClick={()=>setSignInHelp(false)} className="ui-button-primary rounded-lg px-4 py-2">Close help</button></div></AccessibleDialog>}
+        {recoveryOpen&&!STATIC_PREVIEW&&<PasswordRecovery token={resetToken} initialEmail={email} onClose={result=>{
+          if(resetToken!==null)window.history.replaceState(null,'',window.location.pathname+window.location.search);
+          setResetToken(null);setRecoveryOpen(false);
+          if(result){setRecoveryNotice(result);setPassword('');}
+        }}/>}
         {STATIC_PREVIEW && accounts.length > 0 && <div className="mt-6 pt-5 border-t border-slate-200">
           <button aria-expanded={demoOpen} onClick={() => setDemoOpen(o => !o)} className="w-full flex items-center justify-between text-sm text-slate-500 hover:text-slate-700 transition-colors">
             <span>Sample accounts</span>
@@ -1621,7 +1628,7 @@ function WorkspaceApp() {
   };
   useEffect(() => {
     if (STATIC_PREVIEW) { setLoading(false); return; }
-    if (window.location.hash.startsWith('#verify=')) { setLoading(false); return; }
+    if (/^#(?:verify|reset)=/.test(window.location.hash)) { setLoading(false); return; }
     void (async () => {
       try {
         const data = await requestJson("/api/auth/me"); setCurrentUser(data.user);

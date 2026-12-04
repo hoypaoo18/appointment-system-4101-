@@ -65,6 +65,14 @@ CREATE TABLE IF NOT EXISTS account_verifications (
   expires_at BIGINT NOT NULL,
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+  token_hash CHAR(64) PRIMARY KEY,
+  user_id VARCHAR(64) NOT NULL UNIQUE,
+  password_fingerprint CHAR(64) NOT NULL,
+  expires_at BIGINT NOT NULL,
+  INDEX (expires_at),
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
 CREATE TABLE IF NOT EXISTS client_appointments (
   appointment_id VARCHAR(64) PRIMARY KEY, user_id VARCHAR(64) NOT NULL,
   FOREIGN KEY (appointment_id) REFERENCES appointments(id),

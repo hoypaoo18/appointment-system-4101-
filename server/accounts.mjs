@@ -18,6 +18,7 @@ async function verifyPassword(password, hash) {
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 const tokenHash = token => createHash('sha256').update(token).digest('hex');
+export const PASSWORD_RESET_MINUTES = 30;
 const clientInput = input => {
   if (!input || typeof input.name !== 'string' || !input.name.trim() || input.name.trim().length > 255
     || typeof input.email !== 'string' || input.email.length > 255 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.email.trim())
@@ -80,6 +81,35 @@ export function accountStore(query, transaction, audit) {
     async clientProfile(id) {
       const rows = await query('SELECT organization,phone,verified_at FROM client_profiles WHERE user_id=?', [id]);
       return rows[0] ? { organization: rows[0].organization, phone: rows[0].phone, emailVerified: Boolean(rows[0].verified_at), emailVerificationRequired: clientVerificationRequired() } : null;
+    },
+    async issuePasswordReset(email) {
+      return transaction(async () => {
+        const now = Date.now();
+        await query('DELETE FROM password_reset_tokens WHERE expires_at<=?', [now]);
+        const [account] = await query("SELECT u.id,u.email,u.password_hash FROM users u JOIN client_profiles c ON c.user_id=u.id WHERE u.email=? AND u.role='client' AND u.active=1 AND u.is_demo=0", [email]);
+        if (!account) return null;
+        const fingerprint = tokenHash(account.password_hash);
+        const [existing] = await query('SELECT expires_at,password_fingerprint FROM password_reset_tokens WHERE user_id=?', [account.id]);
+        if (existing?.password_fingerprint === fingerprint && Number(existing.expires_at) > now + (PASSWORD_RESET_MINUTES - 5) * 60000) return null;
+        const token = randomBytes(32).toString('hex');
+        await query('DELETE FROM password_reset_tokens WHERE user_id=?', [account.id]);
+        await query('INSERT INTO password_reset_tokens (token_hash,user_id,password_fingerprint,expires_at) VALUES (?,?,?,?)',
+          [tokenHash(token), account.id, fingerprint, now + PASSWORD_RESET_MINUTES * 60000]);
+        return { email:account.email, token };
+      });
+    },
+    async resetClientPassword(token, password, meta = {}) {
+      const invalidLink = 'This reset link is invalid or expired. Request a new link.';
+      if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) fail(invalidLink);
+      if (typeof password !== 'string' || password.length < 12 || password.length > 1024 || password === DEMO_PASSWORD) fail('Choose a unique password of 12–1024 characters.');
+      await transaction(async () => {
+        const [account] = await query("SELECT u.id,u.password_hash,r.password_fingerprint FROM password_reset_tokens r JOIN users u ON u.id=r.user_id WHERE r.token_hash=? AND r.expires_at>? AND u.role='client' AND u.active=1 AND u.is_demo=0", [tokenHash(token), Date.now()]);
+        if (!account || tokenHash(account.password_hash) !== account.password_fingerprint) fail(invalidLink);
+        await query('UPDATE users SET password_hash = ? WHERE id = ?', [await hashPassword(password), account.id]);
+        await query('DELETE FROM password_reset_tokens WHERE user_id=?', [account.id]);
+        await query('DELETE FROM sessions WHERE user_id = ?', [account.id]);
+        await audit.record({ ...meta, actorName:'Client password recovery', action:'user.password_reset', entityType:'user', entityId:account.id });
+      });
     },
     async seed(users) {
       await transaction(async () => {

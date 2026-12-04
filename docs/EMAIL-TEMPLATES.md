@@ -14,7 +14,7 @@ Appointment notifications use a compact, reusable HTML email with a matching pla
 
 Templates cover Pending requests, Confirmed, Rescheduled, Cancelled, Declined, Reminders, Updated details and existing conflict notifications. Client and office recipients receive appropriate wording. A declined request uses the existing `Declined:` cancellation-reason convention; no appointment status or approval rule is changed.
 
-Client rescheduling continues to follow the existing approval policy. If it produces a Pending request, the email correctly says that the new request awaits approval.
+Client rescheduling continues to follow the existing approval policy. When a schedule change returns to Pending, the client receives **Schedule change received — awaiting approval** with the proposed date and time.
 
 ## Files
 
@@ -39,6 +39,7 @@ Older queued notifications without snapshots still receive the branded layout, i
 
 ```powershell
 npm.cmd run preview:emails
+npm.cmd run build
 node --test tests/appointment-email.test.mjs tests/notification-routing.test.mjs tests/reliability.test.mjs
 npm.cmd run test:email-templates
 ```

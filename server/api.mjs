@@ -1,7 +1,7 @@
 import { isProduction, clientVerificationRequired } from './config.mjs';
 import { verifySmtp } from './mail.mjs';
 import { emailConfigured } from './notifications.mjs';
-import { deliverVerification, verificationOrigin } from './verification-mail.mjs';
+import { deliverVerification, verificationOrigin, deliverPasswordReset } from './verification-mail.mjs';
 export function apiHandler(database, { environment = process.env.APP_ENV } = {}) {
   const attempts = new Map();
   const publicAttempts = new Map();
@@ -40,6 +40,28 @@ export function apiHandler(database, { environment = process.env.APP_ENV } = {})
       }
       if (req.method === 'GET' && path === '/api/auth/demo-accounts') return send(200, { users: isProduction() ? [] : await database.accounts.demos() });
       if (req.method === 'GET' && path === '/api/auth/config') return send(200, { verificationRequired: clientVerificationRequired() });
+      if (req.method === 'POST' && path === '/api/auth/forgot-password') {
+        limitPublic(`forgot-password:${meta.ip}`, 5);
+        const { email } = await readBody();
+        if (typeof email !== 'string' || email.length > 255 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+          return send(400, { error:'Enter a valid email address.' });
+        }
+        if (!emailConfigured()) return send(503, { error:'Password reset email is unavailable right now. Contact the appointment office for help.' });
+        const origin = verificationOrigin(req);
+        // Keep the public response the same regardless of account eligibility or mail outcome.
+        send(202, { message:'If an eligible client account uses this email, you will receive a reset link. Check your inbox and spam folder.' });
+        void (async () => {
+          const result = await database.accounts.issuePasswordReset(email.trim().toLowerCase());
+          if (result) await deliverPasswordReset(result.email, result.token, origin);
+        })().catch(() => console.error('Unable to process a password reset email'));
+        return;
+      }
+      if (req.method === 'POST' && path === '/api/auth/reset-password') {
+        limitPublic(`reset-password:${meta.ip}`, 15);
+        const { token, password } = await readBody();
+        await database.accounts.resetClientPassword(token, password, meta);
+        return send(200, { message:'Password updated. Sign in with your new password.' });
+      }
       if (req.method === 'POST' && ['/api/auth/register', '/api/auth/resend-verification', '/api/auth/verify-email'].includes(path)) {
         limitPublic(`${path}:${meta.ip}`, path === '/api/auth/verify-email' ? 30 : 5);
         const input = await readBody();

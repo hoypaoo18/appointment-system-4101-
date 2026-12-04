@@ -52,7 +52,12 @@ export function renderAppointmentEmail(message) {
   const snapshot = message.email?.schemaVersion === 1 && message.email.appointment ? message.email : null;
   const appointment = snapshot?.appointment;
   const reason = short(appointment?.cancellationReason, 240);
-  const copy = copyFor(message.action, snapshot?.recipientRole === 'client', short(appointment?.clientName, 100) || 'the client', reason);
+  const client = snapshot?.recipientRole === 'client';
+  const copy = copyFor(message.action, client, short(appointment?.clientName, 100) || 'the client', reason);
+  if (client && message.action === 'pending' && snapshot.scheduleChange === true) {
+    copy.title = 'Schedule change received — awaiting approval';
+    copy.body = 'We received your request to change the schedule. The proposed date and time below are awaiting approval.';
+  }
   const greeting = short(snapshot?.recipientName, 100) ? `Hello ${short(snapshot.recipientName, 100)},` : 'Hello,';
   const body = snapshot ? copy.body : short(message.body, 450) || copy.body;
   const details = appointment ? [...scheduleDetails(appointment), ['Executive', short(snapshot.executiveName, 100) || 'Assigned executive'], ['Purpose', short(appointment.purpose) || 'Appointment']] : [];

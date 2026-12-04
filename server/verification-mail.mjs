@@ -1,6 +1,22 @@
 import { mailTransport } from './mail.mjs';
 import { isProduction } from './config.mjs';
 import { emailConfigured } from './notifications.mjs';
+import { PASSWORD_RESET_MINUTES } from './accounts.mjs';
+
+export async function deliverPasswordReset(email, token, origin) {
+  const link = `${origin}/#reset=${token}`;
+  const transport = mailTransport();
+  try {
+    await transport.sendMail({
+      from: process.env.SMTP_FROM,
+      to: email,
+      subject: 'Reset your Meridian password',
+      text: `Use this link to reset your Meridian password:\n\n${link}\n\nThe link expires in ${PASSWORD_RESET_MINUTES} minutes and can be used once. If you did not request a reset, you can ignore this email.`,
+    });
+  } finally {
+    transport.close();
+  }
+}
 
 export function verificationOrigin(req) {
   if (isProduction()) return process.env.PUBLIC_ORIGIN;

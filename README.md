@@ -71,7 +71,7 @@ Open the **Local** address printed in the terminal, usually `http://127.0.0.1:51
 On development startup, the backend automatically:
 
 - Creates the configured database if it is missing.
-- Creates missing project tables and applies versioned migrations, including migration 8 for email retry tracking and migration 9 for the No-show appointment outcome.
+- Creates missing project tables and applies versioned migrations, including migration 10 for client password reset links.
 - Seeds development staff accounts and sample records on a fresh project database.
 - Preserves existing project accounts and appointments when applying updates.
 
@@ -148,6 +148,8 @@ Restart the server, sign in as **Admin**, and open **Email Delivery → Test SMT
 Email verification remains optional. To require it, set `REQUIRE_CLIENT_EMAIL_VERIFICATION=true` and restart; clients without verified email addresses will then need to verify before signing in. See [client booking and verification](docs/CLIENT-BOOKING.md) for the complete flow.
 
 Appointment emails include a Meridian logo and concise HTML/plain-text templates. Run `npm.cmd run preview:emails` for offline samples; see [email template documentation](docs/EMAIL-TEMPLATES.md). Existing SMTP configuration is unchanged.
+
+Clients can select **Forgot password?** on the sign-in page and request a one-time email link that expires after 30 minutes. A successful reset ends their existing sessions. The flow uses the configured SMTP sender and works whether or not registration requires email verification. Staff recovery remains with the appointment office. For local SMTP testing, open the emailed link on the computer running the app. Hosted links use the production `PUBLIC_ORIGIN`.
 
 ## Build and checks
 
