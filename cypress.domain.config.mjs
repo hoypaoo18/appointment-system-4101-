@@ -28,7 +28,7 @@ export default defineConfig({
           ];
           const verificationFile = candidates.find(file => existsSync(file));
           if (!verificationFile) throw Error('No Hostinger package-verification.json found in ../outputs/hostinger-*');
-          const verification = JSON.parse(readFileSync(verificationFile, 'utf8'));
+          const verification = JSON.parse(readFileSync(verificationFile, 'utf8').replace(/^\uFEFF/, ''));
           const actualHash = createHash('sha256').update(readFileSync(verification.zip)).digest('hex');
           if (actualHash !== verification.sha256) throw Error('Deployment archive changed after validation');
           return verification;

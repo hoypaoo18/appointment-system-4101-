@@ -95,7 +95,6 @@ async function pollSentDeliveries(adminReq, notificationIds, timeoutMs = 90000) 
 const started = new Date();
 const tag = 'QA-SMTP-' + started.toISOString().replaceAll(/[-:TZ.]/g, '').slice(0, 14);
 const folder = path.join(root, 'outputs', tag);
-await mkdir(folder, { recursive: true });
 
 const rl = readline.createInterface({ input, output });
 const adminReq = createSession();
@@ -251,6 +250,7 @@ try {
     sentAt: e.sent_at,
   }));
 
+  await mkdir(folder, { recursive: true });
   console.log(`\n=== GMAIL INBOX CHECK REQUIRED ===`);
   console.log(`1. Sa Gmail (${RECIPIENT}), mag-search ng: "${tag}"`);
   console.log(`2. I-verify na dumating ang 3 emails: Appointment confirmed, Upcoming appointment reminder (match sa ${slot.date} ${slot.startTime}), at Appointment cancelled.`);
