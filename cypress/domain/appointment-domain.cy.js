@@ -297,7 +297,7 @@ describe('Appointment System hosted regression', () => {
     cy.task('domainEmailEvidence').then(evidence=>{
       for(const key of ['realCredentials','independentSessionPersistence','multiUserState','staleWriteRejected','confirmationSmtpAccepted','reminderSmtpAccepted','cancellationSmtpAccepted','confirmationInboxVerified','reminderInboxVerified','cancellationInboxVerified','reminderContentMatchesAppointment'])expect(evidence.checks[key],key).to.eq(true);
       cy.request('/deployment.json').its('body.build').should('be.a','string').and('include','smtp');
-      expect(evidence.deployment?.build,'recorded SMTP evidence build').to.be.a('string').and('include','smtp');
+      expect(evidence.deployment?.build,'recorded SMTP evidence build').to.be.a('string').and.include('smtp');
       login('James Alderton');
       api('GET','/api/state').its('body.appointments').then(records=>expect(records.find(a=>a.id===evidence.appointment.id)).to.include({status:'cancelled',purpose:evidence.tag}));
       api('GET','/api/admin/email-delivery?status=sent').its('body').then(outbox=>{
