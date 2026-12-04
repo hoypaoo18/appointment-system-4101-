@@ -43,7 +43,7 @@ test('Lost SMTP acknowledgements and failed post-send persistence are held as un
         throw Error('Unexpected database operation: '+sql);
       };
       const store=notificationStore(query,async fn=>fn());await store.tick();await store.tick();
-      assert.equal(state,'uncertain');assert.equal(sends,1);assert.equal(closed,2);
+      assert.equal(state,'uncertain');assert.equal(sends,1);assert.equal(closed,1);
     }
   }finally{
     nodemailer.createTransport=originalTransport;

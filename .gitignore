@@ -25,3 +25,5 @@ qa/zoom-profile/
 qa/artifact/*.png
 qa/artifact/*.xlsx
 backups/
+cypress/screenshots/
+cypress/videos/

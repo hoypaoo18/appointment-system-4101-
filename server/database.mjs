@@ -167,7 +167,7 @@ export async function openDatabase(options = {}) {
     };
     const write = async a => await db.prepare('UPDATE appointments SET executive_id=?, date=?, start_min=?, duration=?, status=?, data=? WHERE id=?').run(a.executiveId,a.date,minutes(a.startTime),a.duration,a.status,JSON.stringify(a),a.id);
     return {
-      state, get, accounts, audit, notifications, scheduling, close: () => {clearInterval(notificationTimer);return db.close();},
+      state, get, accounts, audit, notifications, scheduling, close: () => {clearInterval(notificationTimer);notifications.close();return db.close();},
       async availability(input,user) {
         const old=input.id?await getForUser(input.id,user):null;
         if(user?.role==='executive' && (!user.executiveId || input.executiveId!==user.executiveId)) fail('You can only check your own executive schedule',403);

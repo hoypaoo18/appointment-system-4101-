@@ -1,5 +1,12 @@
 import nodemailer from 'nodemailer';
 
+let authenticationRetryAfter = 0;
+export const smtpRetryState = () => ({ retryAfter: authenticationRetryAfter > Date.now() ? new Date(authenticationRetryAfter).toISOString() : null });
+export const allowedEmailRecipients = () => (process.env.SMTP_ALLOWED_RECIPIENTS || '').split(',').map(value => value.trim().toLowerCase()).filter(Boolean);
+export function recordSmtpFailure(error) {
+  if (error?.code === 'EAUTH') authenticationRetryAfter = Date.now() + 30 * 60000;
+}
+
 // Return setting names and safe explanations only, never credentials or provider responses.
 export function smtpStatus(env = process.env) {
   const issues = [];
@@ -13,14 +20,19 @@ export function smtpStatus(env = process.env) {
   if (!env.SMTP_FROM || placeholder(env.SMTP_FROM) || !/^(?:[^<>\r\n]+\s*<)?[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+>?$/.test(env.SMTP_FROM)) issues.push('SMTP_FROM: enter a valid sender address');
   if ((!local && !env.SMTP_USER) || placeholder(env.SMTP_USER)) issues.push('SMTP_USER: enter the provider username');
   if ((!local && !env.SMTP_PASSWORD) || placeholder(env.SMTP_PASSWORD) || Boolean(env.SMTP_USER) !== Boolean(env.SMTP_PASSWORD)) issues.push('SMTP_PASSWORD: enter the provider SMTP password');
+  const recipients=(env.SMTP_ALLOWED_RECIPIENTS||'').split(',').map(value=>value.trim()).filter(Boolean);
+  if(recipients.length>50 || recipients.some(value=>!/^\S+@[^\s@]+\.[^\s@]+$/.test(value)))issues.push('SMTP_ALLOWED_RECIPIENTS: use a comma-separated list of valid test recipients');
   return { configured: issues.length === 0, issues };
 }
 
-export function mailTransport() {
+export function mailTransport({ pooled = false } = {}) {
   const status = smtpStatus();
   if (!status.configured) throw Object.assign(new Error(status.issues.join('; ')), { status: 503, code: 'SMTP_CONFIG' });
+  const retry=smtpRetryState();
+  if(retry.retryAfter)throw Object.assign(new Error('SMTP authentication is paused until '+retry.retryAfter+' after a provider rejection.'),{status:503,code:'SMTP_AUTH_PAUSED'});
   const host = process.env.SMTP_HOST.trim(), port = Number(process.env.SMTP_PORT || 587);
   return nodemailer.createTransport({ host, port, secure: port === 465 || process.env.SMTP_SECURE === 'true',
+    ...(pooled ? { pool:true, maxConnections:1, maxMessages:100, maxRequeues:0, rateDelta:1000, rateLimit:5 } : {}),
     requireTLS: !['127.0.0.1', 'localhost', '::1'].includes(host),
     auth: process.env.SMTP_USER ? { user: process.env.SMTP_USER, pass: process.env.SMTP_PASSWORD } : undefined,
     connectionTimeout: 10000, greetingTimeout: 10000, socketTimeout: 15000,
@@ -28,6 +40,7 @@ export function mailTransport() {
 }
 
 export function mailError(error) {
+  if(error?.code==='EAUTH' && error.responseCode>=400 && error.responseCode<500)return 'SMTP_TEMP_AUTH: provider temporarily limited authentication; automatic sending is paused before retry';
   const codes = { EDNS: 'EDNS: SMTP hostname could not be resolved', EAUTH: 'EAUTH: SMTP authentication rejected',
     ECONNECTION: 'ECONNECTION: SMTP connection failed', ETIMEDOUT: 'ETIMEDOUT: SMTP connection timed out',
     EENVELOPE: 'EENVELOPE: sender or recipient rejected', EMESSAGE: 'EMESSAGE: message rejected',
@@ -38,6 +51,6 @@ export function mailError(error) {
 export async function verifySmtp() {
   const transport = mailTransport();
   try { await transport.verify(); return { ok: true, message: 'SMTP connection and authentication succeeded. No email was sent.' }; }
-  catch (error) { throw Object.assign(new Error(mailError(error)), { status: 503 }); }
+  catch (error) { recordSmtpFailure(error); throw Object.assign(new Error(mailError(error)), { status: 503 }); }
   finally { transport.close(); }
 }

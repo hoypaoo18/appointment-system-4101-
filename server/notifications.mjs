@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { smtpStatus, mailTransport, mailError } from './mail.mjs';
+import { smtpStatus, mailTransport, mailError, smtpRetryState, recordSmtpFailure, allowedEmailRecipients } from './mail.mjs';
 import { parseDatabaseJson } from './db-json.mjs';
 import { businessDate } from '../shared/appointment-rules.mjs';
 import { renderAppointmentEmail, snapshotAppointmentEmail } from './appointment-email.mjs';
@@ -7,6 +7,8 @@ export const notificationDefaults = { confirmations:true, rescheduling:true, can
 export const emailConfigured = () => smtpStatus().configured;
 export function notificationStore(query, transaction, audit = { record: async () => {} }) {
   let ticking=false;
+  let transport=null;
+  const closeTransport=()=>{transport?.close();transport=null;};
   // Apply the current assignment to old notifications as well as newly created ones.
   const assignmentScope = "(u.role<>'executive' OR a.executive_id=u.executive_id)";
   const visibleNotifications = ' FROM notifications n JOIN users u ON u.id=n.user_id JOIN appointments a ON a.id=n.appointment_id WHERE n.user_id=? AND '+assignmentScope;
@@ -56,14 +58,14 @@ export function notificationStore(query, transaction, audit = { record: async ()
     await recordDelivery(row,'skipped',reason);
   }
   async function flush(){
-    if(!emailConfigured())return;
-    const transport=mailTransport();
-    try {
+    if(!emailConfigured() || smtpRetryState().retryAfter)return;
     const now=Date.now();
     // A crashed worker may have submitted DATA successfully. Never resend an ambiguous delivery automatically.
     await query("UPDATE notification_outbox SET status='uncertain',lease_until=0,last_error='DELIVERY_UNCERTAIN: check provider logs before any resend' WHERE status='sending' AND lease_until<?",[now]);
-    const rows=await query("SELECT o.*,n.data,n.appointment_id,n.user_id FROM notification_outbox o JOIN notifications n ON n.id=o.id WHERE o.attempts<5*(o.retry_count+1) AND ((o.status IN ('pending','failed') AND o.next_attempt<=?)) LIMIT 20",[now]);
+    const allowed=allowedEmailRecipients();
+    const rows=await query("SELECT o.*,n.data,n.appointment_id,n.user_id FROM notification_outbox o JOIN notifications n ON n.id=o.id WHERE o.attempts<5*(o.retry_count+1) AND ((o.status IN ('pending','failed') AND o.next_attempt<=?))"+(allowed.length?' AND LOWER(o.recipient) IN ('+allowed.map(()=>'?').join(',')+')':'')+' ORDER BY o.next_attempt,n.occurred_at,o.id LIMIT 20',[now,...allowed]);
     for(const row of rows){
+      if(allowed.length&&!allowed.includes(row.recipient.toLowerCase()))continue;
       const claimed=await query("UPDATE notification_outbox SET status='sending',lease_until=?,attempts=attempts+1 WHERE id=? AND attempts<5*(retry_count+1) AND status IN ('pending','failed') AND next_attempt<=?",[Date.now()+120000,row.id,Date.now()]);
       if(!claimed.affectedRows)continue;
       let accepted=false;
@@ -81,20 +83,23 @@ export function notificationStore(query, transaction, audit = { record: async ()
           const a=await query('SELECT status,data FROM appointments WHERE id=?',[row.appointment_id]);
           if(!a.length||['completed','cancelled'].includes(a[0].status)||parseDatabaseJson(a[0].data).updatedAt!==message.version||Date.parse(`${parseDatabaseJson(a[0].data).date}T${parseDatabaseJson(a[0].data).startTime}:00+08:00`)<=Date.now()){await skip(row,'RECIPIENT_OR_EVENT_INELIGIBLE');continue;}
         }
+        transport ||= mailTransport({pooled:true});
         await transport.sendMail({from:process.env.SMTP_FROM,to:row.recipient,...renderAppointmentEmail(message),messageId:`<${row.id}@appointment.local>`});
         accepted=true;
         await query("UPDATE notification_outbox SET status='sent',sent_at=?,last_error=NULL,lease_until=0 WHERE id=?",[new Date().toISOString(),row.id]);
         await recordDelivery(row,'sent');
       }catch(error){
+        recordSmtpFailure(error);
+        closeTransport();
         const uncertain=accepted||error.command==='DATA'&&!error.responseCode;
-        await query("UPDATE notification_outbox SET status=?,last_error=?,next_attempt=?,lease_until=0 WHERE id=?",[uncertain?'uncertain':'failed',uncertain?'DELIVERY_UNCERTAIN: check provider logs before any resend':mailError(error),Date.now()+60000*2**(row.attempts%5),row.id]);
+        await query("UPDATE notification_outbox SET status=?,last_error=?,next_attempt=?,lease_until=0 WHERE id=?",[uncertain?'uncertain':'failed',uncertain?'DELIVERY_UNCERTAIN: check provider logs before any resend':mailError(error),Math.max(Date.now()+60000*2**(row.attempts%5),Date.parse(smtpRetryState().retryAfter||'')||0),row.id]);
         await recordDelivery(row,uncertain?'uncertain':'failed',uncertain?'DELIVERY_UNCERTAIN':mailError(error));
+        if(error.code==='EAUTH')break;
       }
     }
-    } finally { transport.close(); }
   }
   return {
-    preferences,list,event,
+    preferences,list,event,close:closeTransport,
     async deliveries(params = new URLSearchParams()) {
       const page=Math.max(1,Math.min(100000,Math.floor(Number(params.get('page')))||1));
       const status=params.get('status')||'';
@@ -102,7 +107,7 @@ export function notificationStore(query, transaction, audit = { record: async ()
       const where=status?' WHERE o.status=?':'',args=status?[status]:[];
       const entries=await query('SELECT o.*,n.occurred_at,n.data FROM notification_outbox o JOIN notifications n ON n.id=o.id'+where+' ORDER BY n.occurred_at DESC,o.id DESC LIMIT 25 OFFSET '+((page-1)*25),args);
       const count=await query('SELECT COUNT(*) AS count FROM notification_outbox o'+where,args);
-      return {smtp:smtpStatus(),page,total:Number(count[0].count),entries:entries.map(({data,...row})=>({...row,title:parseDatabaseJson(data).title,retryable:row.status==='failed'&&row.attempts>=5*(row.retry_count+1)}))};
+      return {smtp:{...smtpStatus(),...smtpRetryState()},deliveryPolicy:{testRecipientsOnly:allowedEmailRecipients().length>0},page,total:Number(count[0].count),entries:entries.map(({data,...row})=>({...row,title:parseDatabaseJson(data).title,retryable:row.status==='failed'&&row.attempts>=5*(row.retry_count+1)}))};
     },
     async retry(id,user,meta={}) {
       if(user?.role!=='admin')throw Object.assign(new Error('Only administrators can retry email delivery'),{status:403});

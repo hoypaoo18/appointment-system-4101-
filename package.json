@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "vite build",
-    "dev": "node --env-file-if-exists=.env.local node_modules/vite/bin/vite.js --host 127.0.0.1",
+    "dev": "node --env-file-if-exists=.env.local qa/run-dev.mjs",
     "typecheck": "tsc --noEmit",
     "start": "node --env-file-if-exists=.env.production server/start.mjs",
     "deploy:build": "npm run build",
@@ -23,7 +23,12 @@
     "test:outcomes": "node --env-file-if-exists=.env.local qa/appointment-outcomes.mjs",
     "test:defects": "node --env-file-if-exists=.env.local qa/defect-regressions.mjs",
     "preview:emails": "node qa/email-template-preview.mjs",
-    "test:email-templates": "node --env-file-if-exists=.env.local qa/email-template-delivery.mjs"
+    "test:email-templates": "node --env-file-if-exists=.env.local qa/email-template-delivery.mjs",
+    "test:cypress": "node --env-file-if-exists=.env.local qa/run-cypress.mjs --headed",
+    "test:cypress:open": "node --env-file-if-exists=.env.local qa/run-cypress.mjs --open",
+    "test:cypress:domain": "node qa/run-domain-cypress.mjs",
+    "test:cypress:domain:open": "node qa/run-domain-cypress.mjs --open",
+    "test:cypress:headless": "node --env-file-if-exists=.env.local qa/run-cypress.mjs"
   },
   "dependencies": {
     "@emotion/react": "11.14.0",
@@ -95,7 +100,8 @@
     "@types/node": "^22.10.0",
     "@types/react": "^18.3.31",
     "@types/react-dom": "^18.3.7",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "cypress": "16.1.0"
   },
   "pnpm": {
     "overrides": {
