@@ -1,7 +1,8 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { createServer } from 'node:http';
+import net from 'node:net';
 import { spawn } from 'node:child_process';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { connectCypressDatabase } from './cypress-database.mjs';
 
@@ -25,8 +26,54 @@ process.env.APP_ENV = 'test';
 process.env.NODE_ENV = 'development';
 process.env.SQA_CYPRESS_OUTPUT = output;
 process.env.SQA_CYPRESS_INTERACTIVE = interactive ? 'true' : 'false';
-process.env.NOTIFICATION_INTERVAL_MS = '3600000';
+process.env.NOTIFICATION_INTERVAL_MS = '1000';
 for (const key of Object.keys(process.env)) if (key.startsWith('SMTP_')) delete process.env[key];
+const inboxFile = path.join(output, 'test-inbox.json');
+await writeFile(inboxFile, '[]');
+process.env.SQA_CYPRESS_INBOX = inboxFile;
+const smtpSockets = new Set();
+let smtpQueue = Promise.resolve();
+const smtpServer = net.createServer(socket => {
+  smtpSockets.add(socket);
+  socket.on('close', () => smtpSockets.delete(socket));
+  socket.setEncoding('utf8');
+  socket.write('220 localhost Cypress SMTP capture\r\n');
+  let buffer = '', dataMode = false, to = [];
+  socket.on('data', chunk => {
+    buffer += chunk;
+    while (buffer.length) {
+      if (dataMode) {
+        const end = buffer.indexOf('\r\n.\r\n');
+        if (end < 0) return;
+        const entry = { to: [...to], raw: buffer.slice(0, end), receivedAt: new Date().toISOString() };
+        buffer = buffer.slice(end + 5);
+        to = [];
+        dataMode = false;
+        smtpQueue = smtpQueue.then(async () => {
+          let current = [];
+          try { current = JSON.parse(await readFile(inboxFile, 'utf8')); } catch {}
+          current.push(entry);
+          await writeFile(inboxFile, JSON.stringify(current, null, 2));
+        });
+        socket.write('250 accepted\r\n');
+        continue;
+      }
+      const end = buffer.indexOf('\r\n');
+      if (end < 0) return;
+      const line = buffer.slice(0, end);
+      buffer = buffer.slice(end + 2);
+      if (/^(EHLO|HELO)/i.test(line)) socket.write('250-localhost\r\n250 8BITMIME\r\n');
+      else if (/^MAIL FROM:/i.test(line)) socket.write('250 OK\r\n');
+      else if (/^RCPT TO:/i.test(line)) { to.push(line.slice(8).trim()); socket.write('250 OK\r\n'); }
+      else if (/^DATA$/i.test(line)) { dataMode = true; socket.write('354 End with dot\r\n'); }
+      else if (/^QUIT$/i.test(line)) { socket.end('221 Bye\r\n'); return; }
+      else socket.write('250 OK\r\n');
+    }
+  });
+  socket.on('error', () => {});
+});
+await new Promise((resolve, reject) => { smtpServer.once('error', reject); smtpServer.listen(0, '127.0.0.1', resolve); });
+Object.assign(process.env, { SMTP_HOST: '127.0.0.1', SMTP_PORT: String(smtpServer.address().port), SMTP_SECURE: 'false', SMTP_FROM: 'Meridian QA <office@example.test>' });
 let connection;
 try { connection = await connectCypressDatabase(root, output); }
 catch (error) {
@@ -75,5 +122,7 @@ try {
 } finally {
   if (server) await new Promise(resolve => { server.closeAllConnections(); server.close(resolve); });
   if (database) await database.close();
+  for (const socket of smtpSockets) socket.destroy();
+  await new Promise(resolve => smtpServer.close(resolve));
   await connection.end();
 }

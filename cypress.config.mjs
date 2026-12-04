@@ -1,6 +1,6 @@
 import { defineConfig } from 'cypress';
 import mysql from 'mysql2/promise';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 export default defineConfig({
@@ -50,8 +50,27 @@ export default defineConfig({
           await db.execute('UPDATE appointments SET date = ?, data = ? WHERE id = ?', [appointment.date, JSON.stringify(appointment), id]);
           return null;
         },
+        async getTestInbox() {
+          const inbox = process.env.SQA_CYPRESS_INBOX;
+          if (!inbox) return [];
+          try { return JSON.parse(await readFile(inbox, 'utf8')); }
+          catch { return []; }
+        },
+        async clearTestInbox() {
+          const inbox = process.env.SQA_CYPRESS_INBOX;
+          if (inbox) await writeFile(inbox, '[]');
+          return null;
+        },
+        async setPasswordResetExpiry({ email, expiresAt }) {
+          if (process.env.SQA_CYPRESS_DATABASE !== name) throw new Error('QA database identity changed');
+          const [rows] = await db.execute('SELECT id FROM users WHERE email = ?', [email.toLowerCase()]);
+          if (!rows.length) throw new Error('QA client not found for reset expiry update');
+          await db.execute('UPDATE password_reset_tokens SET expires_at = ? WHERE user_id = ?', [expiresAt, rows[0].id]);
+          return null;
+        },
         async resetQaDatabase() {
           if (process.env.SQA_CYPRESS_DATABASE !== name) throw new Error('QA database identity changed');
+          if (process.env.SQA_CYPRESS_INBOX) await writeFile(process.env.SQA_CYPRESS_INBOX, '[]');
           await db.query('SET FOREIGN_KEY_CHECKS=0');
           await db.beginTransaction();
           try {

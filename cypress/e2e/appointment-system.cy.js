@@ -87,4 +87,149 @@ describe('Appointment System Excel regression', () => {
   it.skip('TC-39 [manual] complete keyboard and assistive-technology accessibility audit', () => {});
   it('TC-40 record and preferences retained through refresh', () => { login(); create().then(a => { api('PUT', '/api/preferences', { calendarView: 'day', duration: 45 }); cy.reload(); list(a.id); cy.get('tbody tr').should('have.length', 1); state().its('preferences').should('deep.include', { calendarView: 'day', duration: 45 }); }); });
   it('TC-41 [partial] independent session persistence stale write and notifications', () => { login(); create().then(a => { cy.clearCookies(); login(); state().then(s => expect(s.appointments.some(x => x.id === a.id)).to.eq(true)); api('PUT', '/api/appointments/' + a.id, { ...a, purpose: 'Second session update' }); api('PUT', '/api/appointments/' + a.id, { ...a, purpose: 'Stale overwrite' }, false).its('status').should('eq', 409); api('GET', '/api/notifications').its('body.entries').should('have.length.greaterThan', 0); api('POST', '/api/notifications/read-all', {}); api('GET', '/api/notifications').its('body.unread').should('eq', 0); }); });
+  it('TC-42 Forgot Password request confirmation message and reset link in test inbox', () => {
+    const decodeMail = raw => raw.replace(/=\r?\n/g, '').replaceAll('=3D', '=');
+    const waitForMail = (predicate, attempts = 20) => cy.task('getTestInbox').then(messages => {
+      const found = messages.find(predicate);
+      if (found) return found;
+      if (attempts <= 0) throw new Error('Expected email did not arrive in local test inbox');
+      return cy.wait(250).then(() => waitForMail(predicate, attempts - 1));
+    });
+    const clientEmail = 'tc42-client@example.test';
+    api('POST', '/api/auth/register', { name: 'TC42 QA Client', email: clientEmail, password: 'Tc42ClientPass123!', organization: 'QA Org', phone: '09171234567' }).its('status').should('eq', 201);
+    cy.clearCookies();
+    cy.visit('/');
+    cy.intercept('POST', '/api/auth/forgot-password').as('forgotRequest');
+    button('Forgot password\\?').click();
+    cy.get('[role=dialog]').should('be.visible').find('input[type=email]').clear().type(clientEmail);
+    cy.get('[role=dialog]').contains('button', 'Send reset link').click();
+    cy.wait('@forgotRequest').its('response.statusCode').should('eq', 202);
+    cy.get('[role=dialog] [role=status]').should('contain', 'If an eligible client account uses this email, you will receive a reset link.');
+    waitForMail(m => m.to.includes(`<${clientEmail}>`) && m.raw.includes('Subject: Reset your Meridian password')).then(mail => {
+      const decoded = decodeMail(mail.raw);
+      expect(decoded).to.match(/\/#reset=[a-f0-9]{64}/);
+    });
+  });
+  it('TC-43 Password reset show/hide toggle, sign in with new password, reject expired and used links', () => {
+    const decodeMail = raw => raw.replace(/=\r?\n/g, '').replaceAll('=3D', '=');
+    const waitForMail = (predicate, attempts = 20) => cy.task('getTestInbox').then(messages => {
+      const found = messages.find(predicate);
+      if (found) return found;
+      if (attempts <= 0) throw new Error('Expected reset email did not arrive in local test inbox');
+      return cy.wait(250).then(() => waitForMail(predicate, attempts - 1));
+    });
+    const clientEmail = 'tc43-client@example.test';
+    const oldPassword = 'Tc43OldPassword123!';
+    const newPassword = 'Tc43NewPassword456!';
+    api('POST', '/api/auth/register', { name: 'TC43 QA Client', email: clientEmail, password: oldPassword, organization: 'QA Org', phone: '09171234567' }).its('status').should('eq', 201);
+    cy.clearCookies();
+    api('POST', '/api/auth/forgot-password', { email: clientEmail }).its('status').should('eq', 202);
+    waitForMail(m => m.to.includes(`<${clientEmail}>`) && m.raw.includes('Subject: Reset your Meridian password')).then(mail => {
+      const token = /\/#reset=([a-f0-9]{64})/.exec(decodeMail(mail.raw))[1];
+      // Verify expired link rejection
+      cy.task('setPasswordResetExpiry', { email: clientEmail, expiresAt: 1 });
+      api('POST', '/api/auth/reset-password', { token, password: newPassword }, false).then(r => {
+        expect(r.status).to.eq(400);
+        expect(r.body.error).to.match(/invalid or expired/i);
+      });
+      // Restore valid expiry and complete reset through UI with Show/Hide verification
+      cy.task('setPasswordResetExpiry', { email: clientEmail, expiresAt: Date.now() + 600000 });
+      cy.visit(`/#reset=${token}`);
+      cy.get('[role=dialog]').should('contain', 'Choose a new password');
+      cy.get('#reset-password').should('have.attr', 'type', 'password').type(newPassword);
+      cy.get('button[aria-label="Show new password"]').click();
+      cy.get('#reset-password').should('have.attr', 'type', 'text');
+      cy.get('button[aria-label="Hide new password"]').click();
+      cy.get('#reset-password').should('have.attr', 'type', 'password');
+      cy.get('#reset-password-confirm').should('have.attr', 'type', 'password').type(newPassword);
+      cy.get('button[aria-label="Show confirm new password"]').click();
+      cy.get('#reset-password-confirm').should('have.attr', 'type', 'text');
+      cy.get('button[aria-label="Hide confirm new password"]').click();
+      cy.get('#reset-password-confirm').should('have.attr', 'type', 'password');
+      cy.intercept('POST', '/api/auth/reset-password').as('resetSubmit');
+      cy.get('[role=dialog]').contains('button', 'Reset password').click();
+      cy.wait('@resetSubmit').its('response.statusCode').should('eq', 200);
+      cy.contains('[role=status]', 'Password updated. Sign in with your new password.').should('be.visible');
+      // Old password rejected; new password signs in
+      api('POST', '/api/auth/login', { email: clientEmail, password: oldPassword }, false).its('status').should('eq', 401);
+      cy.get('#login-email').clear().type(clientEmail);
+      cy.get('#login-password').clear().type(newPassword);
+      button('Sign In').click();
+      cy.contains('main h1', /good morning/i).should('be.visible');
+      // Reusing already-used token is rejected
+      api('POST', '/api/auth/reset-password', { token, password: 'AnotherNewPassword789!' }, false).then(r => {
+        expect(r.status).to.eq(400);
+        expect(r.body.error).to.match(/invalid or expired/i);
+      });
+    });
+  });
+  it('TC-44 Reschedule email returns client appointment to Pending with new date and time', () => {
+    const decodeMail = raw => raw.replace(/=\r?\n/g, '').replaceAll('=3D', '=');
+    const waitForMail = (predicate, attempts = 30) => cy.task('getTestInbox').then(messages => {
+      const found = messages.find(predicate);
+      if (found) return found;
+      if (attempts <= 0) throw new Error('Expected reschedule email did not arrive in local test inbox');
+      return cy.wait(300).then(() => waitForMail(predicate, attempts - 1));
+    });
+    const clientEmail = 'tc44-client@example.test';
+    const clientPass = 'Tc44ClientPass123!';
+    const oldDate = day(14);
+    const newDate = day(16);
+    const expectedDate = new Intl.DateTimeFormat('en-US', { weekday: 'long', year: 'numeric', month: 'short', day: 'numeric', timeZone: 'Asia/Manila' }).format(new Date(`${newDate}T12:00:00+08:00`));
+    api('POST', '/api/auth/register', { name: 'TC44 Reschedule Client', email: clientEmail, password: clientPass, organization: 'QA Org', phone: '09171234567' }).its('status').should('eq', 201);
+    api('POST', '/api/appointments', input({ clientName: 'TC44 Reschedule Client', clientEmail, purpose: 'TC44 Schedule Change', date: oldDate, startTime: '09:00', duration: 30 })).then(r => {
+      expect(r.status).to.eq(201);
+      const createdApt = r.body.appointment;
+      expect(createdApt.status).to.eq('pending');
+      // Admin approves so appointment is Confirmed before reschedule
+      cy.clearCookies();
+      api('POST', '/api/auth/login', { email: emails.admin, password });
+      api('POST', `/api/appointments/${createdApt.id}/approve`, { updatedAt: createdApt.updatedAt }).then(appRes => {
+        const confirmedApt = appRes.body.appointment;
+        expect(confirmedApt.status).to.eq('confirmed');
+        cy.task('clearTestInbox');
+        // Client logs in and reschedules to newDate at 14:30 (2:30 PM)
+        cy.clearCookies();
+        api('POST', '/api/auth/login', { email: clientEmail, password: clientPass });
+        api('POST', `/api/appointments/${confirmedApt.id}/reschedule`, { updatedAt: confirmedApt.updatedAt, date: newDate, startTime: '14:30', duration: 30, reason: 'Client requested afternoon slot' }).then(resRes => {
+          expect(resRes.status).to.eq(200);
+          expect(resRes.body.appointment).to.include({ status: 'pending', date: newDate, startTime: '14:30' });
+        });
+        cy.visit('/');
+        cy.get('[data-metric="pending"] .dashboard-stat-value').should('have.text', '1');
+        cy.get('[data-status="pending"]').should('contain', 'Pending');
+        waitForMail(m => m.to.includes(`<${clientEmail}>`) && decodeMail(m.raw).includes('We received your request to change the schedule')).then(mail => {
+          const decoded = decodeMail(mail.raw);
+          expect(decoded).to.include(expectedDate);
+          expect(decoded).to.include('2:30 PM');
+          expect(decoded).to.include('3:00 PM');
+          expect(decoded).not.to.include('9:00 AM');
+        });
+      });
+    });
+  });
+  it('TC-45 No-show Assistant marks eligible appointment as No-show and verifies saved in History', () => {
+    login('assistant');
+    state().then(s => {
+      const eligible = s.appointments.find(a => a.status === 'confirmed' && a.date < day(0));
+      expect(eligible, 'seeded past confirmed appointment').to.exist;
+      detail(eligible);
+      button('Record No-show').click();
+      cy.get('[role=dialog]').should('contain', 'Record No-show');
+      cy.get('[role=dialog]').contains('button', 'Confirm No-show').should('be.disabled');
+      cy.get('[role=dialog] textarea').type('Client did not attend scheduled meeting');
+      cy.intercept('POST', `/api/appointments/${eligible.id}/no-show`).as('recordNoShow');
+      cy.get('[role=dialog]').contains('button', 'Confirm No-show').should('be.enabled').click();
+      cy.wait('@recordNoShow').its('response.statusCode').should('eq', 200);
+      cy.contains('No-show reason:').should('be.visible');
+      cy.contains('Client did not attend scheduled meeting').should('be.visible');
+      cy.reload();
+      nav('Appointment History');
+      cy.get('[aria-label="Filter history by status"]').select('no-show');
+      cy.get('[aria-label="Search appointment history"]').type(eligible.id);
+      cy.get('tbody tr').should('have.length', 1).and('contain', 'No-show').find(`button[title="${eligible.id}"]`).should('exist');
+      cy.get('tbody button[aria-label="View Details"]').click();
+      cy.get('main').should('contain', 'No-show').and('contain', 'Client did not attend scheduled meeting');
+    });
+  });
 });

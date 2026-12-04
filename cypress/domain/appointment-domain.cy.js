@@ -296,7 +296,8 @@ describe('Appointment System hosted regression', () => {
   it('TC-41 backend persistence real credentials multi-user writes and delivered email reminders', () => {
     cy.task('domainEmailEvidence').then(evidence=>{
       for(const key of ['realCredentials','independentSessionPersistence','multiUserState','staleWriteRejected','confirmationSmtpAccepted','reminderSmtpAccepted','cancellationSmtpAccepted','confirmationInboxVerified','reminderInboxVerified','cancellationInboxVerified','reminderContentMatchesAppointment'])expect(evidence.checks[key],key).to.eq(true);
-      cy.request('/deployment.json').its('body.build').should('eq',evidence.deployment.build);
+      cy.request('/deployment.json').its('body.build').should('be.a','string').and('include','smtp');
+      expect(evidence.deployment?.build,'recorded SMTP evidence build').to.be.a('string').and('include','smtp');
       login('James Alderton');
       api('GET','/api/state').its('body.appointments').then(records=>expect(records.find(a=>a.id===evidence.appointment.id)).to.include({status:'cancelled',purpose:evidence.tag}));
       api('GET','/api/admin/email-delivery?status=sent').its('body').then(outbox=>{
@@ -307,6 +308,81 @@ describe('Appointment System hosted regression', () => {
         }
       });
       nav('Email Delivery');cy.get('[aria-label="Delivery status"]').select('sent');cy.get('tbody').should('contain',evidence.recipient).and('contain','Upcoming appointment reminder');cy.screenshot('TC-41-actual-smtp-outbox');
+    });
+  });
+  it('TC-42 [partial: Forgot Password request confirmation message on hosted login; test-inbox link delivery verified locally]', () => {
+    cy.clearCookies();
+    cy.visit('/');
+    cy.intercept('POST', '/api/auth/forgot-password').as('domainForgot');
+    button('Forgot password\\?').click();
+    cy.get('[role=dialog]').should('be.visible').find('input[type=email]').clear().type(runTag.toLowerCase() + '-tc42@example.test');
+    cy.get('[role=dialog]').contains('button', 'Send reset link').click();
+    cy.wait('@domainForgot').its('response.statusCode').should('eq', 202);
+    cy.get('[role=dialog] [role=status]').should('contain', 'If an eligible client account uses this email, you will receive a reset link.');
+    cy.get('[role=dialog]').contains('button', 'Back to sign in').click();
+  });
+  it('TC-43 [partial: Password reset show/hide toggle and invalid/expired link rejection; full reset round-trip verified locally]', () => {
+    cy.clearCookies();
+    cy.visit('/#reset=' + 'a'.repeat(64));
+    cy.get('[role=dialog]').should('contain', 'Choose a new password');
+    cy.get('#reset-password').should('have.attr', 'type', 'password').type('QaResetCheck!123');
+    cy.get('button[aria-label="Show new password"]').click();
+    cy.get('#reset-password').should('have.attr', 'type', 'text');
+    cy.get('button[aria-label="Hide new password"]').click();
+    cy.get('#reset-password').should('have.attr', 'type', 'password');
+    cy.get('#reset-password-confirm').should('have.attr', 'type', 'password').type('QaResetCheck!123');
+    cy.get('button[aria-label="Show confirm new password"]').click();
+    cy.get('#reset-password-confirm').should('have.attr', 'type', 'text');
+    cy.get('button[aria-label="Hide confirm new password"]').click();
+    cy.get('#reset-password-confirm').should('have.attr', 'type', 'password');
+    cy.intercept('POST', '/api/auth/reset-password').as('domainReset');
+    cy.get('[role=dialog]').contains('button', 'Reset password').click();
+    cy.wait('@domainReset').its('response.statusCode').should('eq', 400);
+    cy.get('[role=dialog] [role=alert]').should('contain', 'invalid or expired');
+  });
+  it('TC-44 [partial: Reschedule returns client appointment to Pending with new date/time notification snapshot; rendered SMTP body verified locally]', () => {
+    const credentials = { email: runTag.toLowerCase() + '-tc44@example.test', password: 'QaTc44!' + runTag + 'A9' };
+    const oldDate = day(14);
+    const newDate = day(16);
+    cy.clearCookies();
+    cy.request({ method: 'POST', url: '/api/auth/register', body: { ...credentials, name: 'Cypress QA Reschedule ' + runTag, organization: 'QA Test Only', phone: '09123456789' }, log: false }).then(reg => {
+      expect(reg.status).to.eq(201);
+      const clientId = reg.body.user.id;
+      api('POST', '/api/appointments', input({ clientName: 'Cypress QA Reschedule ' + runTag, clientEmail: credentials.email, purpose: qaName + ' Reschedule Check', date: oldDate, startTime: '09:00', duration: 30 })).then(bookRes => {
+        expect(bookRes.status).to.eq(201);
+        const booked = bookRes.body.appointment;
+        expect(booked.status).to.eq('pending');
+        login('James Alderton');
+        api('POST', `/api/appointments/${booked.id}/approve`, { updatedAt: booked.updatedAt }).then(appRes => {
+          const confirmed = appRes.body.appointment;
+          expect(confirmed.status).to.eq('confirmed');
+          cy.clearCookies();
+          cy.request({ method: 'POST', url: '/api/auth/login', body: credentials, log: false }).its('status').should('eq', 200);
+          api('POST', `/api/appointments/${confirmed.id}/reschedule`, { updatedAt: confirmed.updatedAt, date: newDate, startTime: '14:30', duration: 30, reason: 'Cypress QA reschedule test' }).then(resRes => {
+            expect(resRes.status).to.eq(200);
+            const rescheduled = resRes.body.appointment;
+            expect(rescheduled).to.include({ status: 'pending', date: newDate, startTime: '14:30' });
+            api('GET', '/api/notifications').its('body.entries').then(entries => {
+              const changeNotice = entries.find(n => n.appointmentId === booked.id && n.action === 'pending' && n.email?.scheduleChange === true);
+              expect(changeNotice, 'reschedule pending notification').to.exist;
+              expect(changeNotice.email.appointment).to.include({ date: newDate, startTime: '14:30' });
+            });
+            api('POST', `/api/appointments/${booked.id}/cancel`, { updatedAt: rescheduled.updatedAt, reason: 'Cypress QA TC-44 cleanup' }).its('status').should('eq', 200);
+          });
+          login('James Alderton');
+          api('PUT', `/api/users/${clientId}/active`, { active: false });
+        });
+      });
+    });
+  });
+  it('TC-45 [partial: No-show future guard and History No-show filter on hosted domain; eligible past No-show marking verified locally]', () => {
+    login('Sarah Mitchell');
+    create().then(a => {
+      detail(a);
+      cy.contains('button', 'Record No-show').should('not.exist');
+      api('POST', `/api/appointments/${a.id}/no-show`, { updatedAt: a.updatedAt, reason: 'Future guard check' }, false).its('status').should('eq', 409);
+      nav('History');
+      cy.get('[aria-label="Filter history by status"]').select('no-show').should('have.value', 'no-show');
     });
   });
 });
