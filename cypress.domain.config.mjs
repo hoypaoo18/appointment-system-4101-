@@ -15,8 +15,8 @@ export default defineConfig({
     setupNodeEvents(on) {
       on('task', {
         domainBuildEvidence() {
-          const root=path.resolve('..','outputs','hostinger-0ee4647');
-          const verification=JSON.parse(readFileSync(path.join(root,'smtp-queue-package-verification.json'),'utf8'));
+          const root=path.resolve('..','outputs','hostinger-fdc0f45');
+          const verification=JSON.parse(readFileSync(path.join(root,'package-verification.json'),'utf8'));
           const actualHash=createHash('sha256').update(readFileSync(verification.zip)).digest('hex');
           if(actualHash!==verification.sha256)throw Error('Deployment archive changed after validation');
           return verification;
