@@ -1,6 +1,7 @@
 import { defineConfig } from 'cypress';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
-import { readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { writeFile, copyFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 
@@ -15,10 +16,21 @@ export default defineConfig({
     setupNodeEvents(on) {
       on('task', {
         domainBuildEvidence() {
-          const root=path.resolve('..','outputs','hostinger-fdc0f45');
-          const verification=JSON.parse(readFileSync(path.join(root,'package-verification.json'),'utf8'));
-          const actualHash=createHash('sha256').update(readFileSync(verification.zip)).digest('hex');
-          if(actualHash!==verification.sha256)throw Error('Deployment archive changed after validation');
+          const outputsRoot = path.resolve('..', 'outputs');
+          const shortHead = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim();
+          const candidates = [
+            path.join(outputsRoot, `hostinger-${shortHead}`, 'package-verification.json'),
+            ...readdirSync(outputsRoot)
+              .filter(name => name.startsWith('hostinger-'))
+              .map(name => path.join(outputsRoot, name, 'package-verification.json'))
+              .filter(file => existsSync(file))
+              .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs),
+          ];
+          const verificationFile = candidates.find(file => existsSync(file));
+          if (!verificationFile) throw Error('No Hostinger package-verification.json found in ../outputs/hostinger-*');
+          const verification = JSON.parse(readFileSync(verificationFile, 'utf8'));
+          const actualHash = createHash('sha256').update(readFileSync(verification.zip)).digest('hex');
+          if (actualHash !== verification.sha256) throw Error('Deployment archive changed after validation');
           return verification;
         },
         async domainEmailEvidence() {
