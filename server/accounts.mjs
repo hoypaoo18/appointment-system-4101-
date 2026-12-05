@@ -1,6 +1,7 @@
 import { randomBytes, scrypt, timingSafeEqual, createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import { isProduction, clientVerificationRequired } from './config.mjs';
+import { isValidRegistrationEmail, registrationEmailError } from '../shared/registration-email.mjs';
 const derive = promisify(scrypt);
 export const DEMO_PASSWORD = 'MeridianDemo123!';
 const fail = (message, status = 400) => { throw Object.assign(new Error(message), { status }); };
@@ -20,8 +21,8 @@ async function verifyPassword(password, hash) {
 const tokenHash = token => createHash('sha256').update(token).digest('hex');
 export const PASSWORD_RESET_MINUTES = 30;
 const clientInput = input => {
+  if (!isValidRegistrationEmail(input?.email)) fail(registrationEmailError);
   if (!input || typeof input.name !== 'string' || !input.name.trim() || input.name.trim().length > 255
-    || typeof input.email !== 'string' || input.email.length > 255 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.email.trim())
     || typeof input.password !== 'string' || input.password.length < 12 || input.password.length > 1024 || input.password === DEMO_PASSWORD
     || typeof input.organization !== 'string' || !input.organization.trim() || input.organization.trim().length > 255
     || typeof input.phone !== 'string' || input.phone.length > 64 || !/^[+\d\s().-]+$/.test(input.phone) || input.phone.replace(/\D/g, '').length < 7) {

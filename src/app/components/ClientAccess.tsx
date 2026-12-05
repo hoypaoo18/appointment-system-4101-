@@ -3,6 +3,7 @@ import { Calendar, Eye, EyeOff, ArrowLeft, MailCheck, CheckCircle2 } from 'lucid
 import type { AppUser } from '../App';
 import {ApiError,isCancelled} from '../api';
 import {useRequestScope} from '../hooks/useRequestScope';
+import { isValidRegistrationEmail, registrationEmailError } from '../../../shared/registration-email.mjs';
 
 type Mode = 'register' | 'resend' | 'verify';
 export function ClientAccess({ initialMode, verificationRequired, onRegistered, onBack }: { initialMode: Mode; verificationRequired: boolean; onRegistered: (user: AppUser) => void; onBack: () => void }) {
@@ -12,6 +13,8 @@ export function ClientAccess({ initialMode, verificationRequired, onRegistered, 
   const [token, setToken] = useState(() => new URLSearchParams(window.location.hash.slice(1)).get('verify') || '');
   const [form, setForm] = useState({ name: '', email: '', organization: '', phone: '', password: '', confirm: '' });
   const [visible, setVisible] = useState(false);
+  const emailInput = useRef<HTMLInputElement>(null);
+  const [emailError, setEmailError] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
@@ -26,6 +29,11 @@ export function ClientAccess({ initialMode, verificationRequired, onRegistered, 
   const submit = async (event: FormEvent) => {
     event.preventDefault(); if (lock.current||registrationUncertain) return;
     setError(''); setMessage(''); setPreview('');
+    if (mode === 'register' && !isValidRegistrationEmail(form.email)) {
+      setEmailError(registrationEmailError);
+      emailInput.current?.focus();
+      return;
+    }
     if (mode === 'register' && form.password !== form.confirm) { setError('Passwords do not match.'); return; }
     lock.current=true;setBusy(true);
     try {
@@ -75,7 +83,19 @@ export function ClientAccess({ initialMode, verificationRequired, onRegistered, 
             <label className="client-access-field">Organization<input className={input} required maxLength={255} autoComplete="organization" placeholder="Your organization, or Individual" value={form.organization} onChange={e => change('organization',e.target.value)} /></label>
             <label className="client-access-field">Phone number<input className={input} required type="tel" maxLength={64} autoComplete="tel" value={form.phone} onChange={e => change('phone',e.target.value)} /></label>
           </>}
-          {mode !== 'verify' && <label className="client-access-field">Email<input className={input} required type="email" maxLength={255} autoComplete="email" value={form.email} onChange={e => change('email',e.target.value)} /></label>}
+          {mode !== 'verify' && <div>
+            <label className="client-access-field">Email
+              <input ref={emailInput} className={input} required type="email" maxLength={255} autoComplete="email" value={form.email}
+                aria-invalid={mode === 'register' && !!emailError || undefined}
+                aria-describedby={mode === 'register' && emailError ? 'registration-email-error' : undefined}
+                onBlur={() => {
+                  if (mode === 'register' && form.email) setEmailError(isValidRegistrationEmail(form.email) ? '' : registrationEmailError);
+                }}
+                onInvalid={() => { if (mode === 'register') setEmailError(registrationEmailError); }}
+                onChange={event => { change('email', event.target.value); setEmailError(''); }} />
+            </label>
+            {mode === 'register' && emailError && <p id="registration-email-error" role="alert" className="mt-1.5 text-xs text-red-700">{emailError}</p>}
+          </div>}
           {mode === 'register' && <>
             <label className="client-access-field" htmlFor="register-password">Password<span className="login-password-control"><input id="register-password" className={input} required type={visible ? 'text' : 'password'} minLength={12} maxLength={1024} autoComplete="new-password" aria-describedby="register-password-help" value={form.password} onChange={e => change('password',e.target.value)} /><button type="button" className="password-visibility-toggle" aria-controls="register-password" aria-label={visible ? 'Hide password' : 'Show password'} onClick={() => setVisible(value => !value)}>{visible ? <EyeOff className="w-4 h-4" aria-hidden="true" /> : <Eye className="w-4 h-4" aria-hidden="true" />}</button></span></label>
             <p id="register-password-help" className="text-xs text-slate-500">Use at least 12 characters.</p>

@@ -31,6 +31,41 @@ test('Public registration cannot submit staff authority and rejects invalid deta
   assert.equal(databaseCalls,0);
 });
 
+test('Registration rejects malformed email addresses and normalizes valid ones before lookup', async () => {
+  const lookups = [];
+  const accounts = accountStore(async (sql, params) => {
+    assert.match(sql, /SELECT id FROM users WHERE email/);
+    lookups.push(params[0]);
+    return [{ id: 'existing-client' }];
+  }, async fn => fn(), {});
+  const input = { name: 'Client', phone: '09171234567', organization: 'Individual', password: 'ValidClientPassword123!' };
+  await environment({ REQUIRE_CLIENT_EMAIL_VERIFICATION: 'false' }, () => withApi({ accounts, audit: { record: async () => {} } }, async (_base, post) => {
+    for (const email of ['client@example', '.client@example.com', 'client@example..com', 'client@-example.com']) {
+      const response = await post('/api/auth/register', { ...input, email });
+      assert.equal(response.status, 400);
+      assert.match((await response.json()).error, /Enter a valid email address/);
+    }
+    assert.deepEqual(lookups, []);
+    const response = await post('/api/auth/register', { ...input, email: ' Client+Booking@Mail.Example.COM ' });
+    assert.equal(response.status, 409);
+    assert.deepEqual(lookups, ['client+booking@mail.example.com']);
+  }));
+});
+
+test('Registration rejects asterisks anywhere in the email before database access', async () => {
+  const queries = [];
+  const accounts = accountStore(async (...args) => { queries.push(args); throw Error('Unexpected database access'); }, async fn => fn(), {});
+  const input = { name: 'Client', phone: '09171234567', organization: 'Individual', password: 'ValidClientPassword123!' };
+  await environment({ REQUIRE_CLIENT_EMAIL_VERIFICATION: 'false' }, () => withApi({ accounts, audit: { record: async () => {} } }, async (_base, post) => {
+    for (const email of ['*client@example.com', 'cli*ent@example.com', 'client*@example.com', 'client@ex*ample.com', 'client@example.com*']) {
+      const response = await post('/api/auth/register', { ...input, email });
+      assert.equal(response.status, 400, email);
+      assert.match((await response.json()).error, /Enter a valid email address/);
+    }
+    assert.deepEqual(queries, []);
+  }));
+});
+
 test('Client API forwards the authenticated identity for state, availability, saves and actions, and denies staff controls',async()=>{
   const user={id:'client-1',role:'client',name:'Client One'};
   const calls=[];
