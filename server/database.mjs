@@ -14,6 +14,7 @@ import { creationRequest } from './creation-request.mjs';
 export const today = () => businessDate();
 const fail = (message, status = 400) => { throw Object.assign(new Error(message), { status }); };
 const minutes = t => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
+const normalizeBookingText = value => (value ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
 
 export async function openDatabase(options = {}) {
   validateProductionConfig();
@@ -157,8 +158,16 @@ export async function openDatabase(options = {}) {
       if (typeof a.notes !== 'string' || a.notes.length > 10000) fail('Invalid notes');
       if (!(await db.prepare('SELECT id FROM executives WHERE id = ?').get(a.executiveId))) fail('Invalid executive');
       const policy = await scheduling.get(a.executiveId);
-      const existing = await db.prepare("SELECT data FROM appointments WHERE executive_id = ? AND date = ? AND status NOT IN ('cancelled','completed','no-show')").all(a.executiveId, a.date);
-      const availability = slotAvailability(a, policy, existing.map(row => parseDatabaseJson(row.data)), {
+      const rows = await db.prepare("SELECT data FROM appointments WHERE executive_id = ? AND date = ? AND status NOT IN ('cancelled','completed','no-show')").all(a.executiveId, a.date);
+      const existing = rows.map(row => parseDatabaseJson(row.data));
+      if (!old) {
+        const purpose = normalizeBookingText(a.purpose);
+        const email = normalizeBookingText(a.clientEmail);
+        const duplicate = existing.some(record => record.startTime === a.startTime && normalizeBookingText(record.purpose) === purpose &&
+          (user?.role === 'client' ? record.clientUserId === user.id : normalizeBookingText(record.clientEmail) === email));
+        if (duplicate) fail('An appointment with the same purpose is already booked for this executive at this time. Open the existing appointment or choose another time.', 409);
+      }
+      const availability = slotAvailability(a, policy, existing, {
         allowPast: !!old && old.date === a.date && old.startTime === a.startTime,
       });
       if (!availability.available) fail(user?.role === 'client' && availability.conflictId ? 'This time is unavailable. Choose another time.' : availability.reason, availability.status);
