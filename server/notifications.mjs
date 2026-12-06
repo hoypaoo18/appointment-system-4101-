@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { smtpStatus, mailTransport, mailError, smtpRetryState, recordSmtpFailure, allowedEmailRecipients } from './mail.mjs';
+import { smtpStatus, mailTransport, mailError, smtpRetryState, recordSmtpFailure, recordSmtpSuccess, allowedEmailRecipients } from './mail.mjs';
 import { parseDatabaseJson } from './db-json.mjs';
 import { businessDate } from '../shared/appointment-rules.mjs';
 import { renderAppointmentEmail, snapshotAppointmentEmail } from './appointment-email.mjs';
@@ -67,6 +67,7 @@ export function notificationStore(query, transaction, audit = { record: async ()
     const allowed=allowedEmailRecipients();
     const rows=await query("SELECT o.*,n.data,n.appointment_id,n.user_id FROM notification_outbox o JOIN notifications n ON n.id=o.id WHERE o.attempts<5*(o.retry_count+1) AND ((o.status IN ('pending','failed') AND o.next_attempt<=?))"+(allowed.length?' AND LOWER(o.recipient) IN ('+allowed.map(()=>'?').join(',')+')':'')+' ORDER BY o.next_attempt,n.occurred_at,o.id LIMIT 20',[now,...allowed]);
     for(const row of rows){
+      if(smtpRetryState().retryAfter)break;
       if(allowed.length&&!allowed.includes(row.recipient.toLowerCase()))continue;
       const claimed=await query("UPDATE notification_outbox SET status='sending',lease_until=?,attempts=attempts+1 WHERE id=? AND attempts<5*(retry_count+1) AND status IN ('pending','failed') AND next_attempt<=?",[Date.now()+120000,row.id,Date.now()]);
       if(!claimed.affectedRows)continue;
@@ -88,15 +89,22 @@ export function notificationStore(query, transaction, audit = { record: async ()
         transport ||= mailTransport({pooled:true});
         await transport.sendMail({from:process.env.SMTP_FROM,to:row.recipient,...renderAppointmentEmail(message),messageId:`<${row.id}@appointment.local>`});
         accepted=true;
+        recordSmtpSuccess();
         await query("UPDATE notification_outbox SET status='sent',sent_at=?,last_error=NULL,lease_until=0 WHERE id=?",[new Date().toISOString(),row.id]);
         await recordDelivery(row,'sent');
       }catch(error){
         recordSmtpFailure(error);
         closeTransport();
+        if(!accepted && ['EAUTH','SMTP_AUTH_PAUSED'].includes(error.code)){
+          const reason = error.code === 'EAUTH' ? mailError(error) : 'SMTP_AUTH_PAUSED: reconnecting before delivery';
+          // Authentication failed before an email could be sent. Preserve the message's retry budget.
+          await query("UPDATE notification_outbox SET status='pending',attempts=attempts-1,next_attempt=0,lease_until=0,last_error=? WHERE id=? AND status='sending'",[reason,row.id]);
+          await recordDelivery(row,'deferred',reason);
+          break;
+        }
         const uncertain=accepted||error.command==='DATA'&&!error.responseCode;
-        await query("UPDATE notification_outbox SET status=?,last_error=?,next_attempt=?,lease_until=0 WHERE id=?",[uncertain?'uncertain':'failed',uncertain?'DELIVERY_UNCERTAIN: check provider logs before any resend':mailError(error),Math.max(Date.now()+60000*2**(row.attempts%5),Date.parse(smtpRetryState().retryAfter||'')||0),row.id]);
+        await query("UPDATE notification_outbox SET status=?,last_error=?,next_attempt=?,lease_until=0 WHERE id=?",[uncertain?'uncertain':'failed',uncertain?'DELIVERY_UNCERTAIN: check provider logs before any resend':mailError(error),Date.now()+60000*2**(row.attempts%5),row.id]);
         await recordDelivery(row,uncertain?'uncertain':'failed',uncertain?'DELIVERY_UNCERTAIN':mailError(error));
-        if(error.code==='EAUTH')break;
       }
     }
   }

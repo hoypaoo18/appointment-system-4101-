@@ -1,10 +1,25 @@
 import nodemailer from 'nodemailer';
 
-let authenticationRetryAfter = 0;
-export const smtpRetryState = () => ({ retryAfter: authenticationRetryAfter > Date.now() ? new Date(authenticationRetryAfter).toISOString() : null });
+const minute = 60_000;
+let authenticationFailure = null;
+const temporaryAuthError = error => error.responseCode >= 400 && error.responseCode < 500;
+export function smtpRetryState() {
+  const failure = authenticationFailure;
+  if (!failure || failure.retryAt <= Date.now()) return { retryAfter: null };
+  return { retryAfter: new Date(failure.retryAt).toISOString(), reason: failure.reason };
+}
 export const allowedEmailRecipients = () => (process.env.SMTP_ALLOWED_RECIPIENTS || '').split(',').map(value => value.trim().toLowerCase()).filter(Boolean);
 export function recordSmtpFailure(error) {
-  if (error?.code === 'EAUTH') authenticationRetryAfter = Date.now() + 30 * 60000;
+  if (error?.code !== 'EAUTH') return;
+  const now = Date.now();
+  const temporary = temporaryAuthError(error);
+  const streak = temporary && authenticationFailure?.reason === 'temporary' ? authenticationFailure.streak + 1 : 1;
+  const delay = temporary ? Math.min(30, 2 ** (streak - 1)) * minute : 30 * minute;
+  authenticationFailure = { reason: temporary ? 'temporary' : 'credentials', streak, retryAt: now + delay, failedAt: now };
+}
+
+export function recordSmtpSuccess() {
+  if (!smtpRetryState().retryAfter) authenticationFailure = null;
 }
 
 // Return setting names and safe explanations only, never credentials or provider responses.
@@ -25,11 +40,9 @@ export function smtpStatus(env = process.env) {
   return { configured: issues.length === 0, issues };
 }
 
-export function mailTransport({ pooled = false } = {}) {
+function createMailTransport(pooled) {
   const status = smtpStatus();
   if (!status.configured) throw Object.assign(new Error(status.issues.join('; ')), { status: 503, code: 'SMTP_CONFIG' });
-  const retry=smtpRetryState();
-  if(retry.retryAfter)throw Object.assign(new Error('SMTP authentication is paused until '+retry.retryAfter+' after a provider rejection.'),{status:503,code:'SMTP_AUTH_PAUSED'});
   const host = process.env.SMTP_HOST.trim(), port = Number(process.env.SMTP_PORT || 587);
   return nodemailer.createTransport({ host, port, secure: port === 465 || process.env.SMTP_SECURE === 'true',
     ...(pooled ? { pool:true, maxConnections:1, maxMessages:100, maxRequeues:0, rateDelta:1000, rateLimit:5 } : {}),
@@ -39,8 +52,20 @@ export function mailTransport({ pooled = false } = {}) {
     disableFileAccess: true, disableUrlAccess: true });
 }
 
+function requireSmtpReady({ recheck = false } = {}) {
+  const retry = smtpRetryState();
+  if (retry.retryAfter && !(recheck && retry.reason === 'credentials' && Date.now() - authenticationFailure.failedAt >= minute)) {
+    throw Object.assign(new Error('SMTP authentication retry is scheduled for ' + retry.retryAfter + '.'), { status: 503, code: 'SMTP_AUTH_PAUSED' });
+  }
+}
+
+export function mailTransport({ pooled = false } = {}) {
+  requireSmtpReady();
+  return createMailTransport(pooled);
+}
+
 export function mailError(error) {
-  if(error?.code==='EAUTH' && error.responseCode>=400 && error.responseCode<500)return 'SMTP_TEMP_AUTH: provider temporarily limited authentication; automatic sending is paused before retry';
+  if(error?.code==='EAUTH' && temporaryAuthError(error))return 'SMTP_TEMP_AUTH: provider temporarily rejected authentication';
   const codes = { EDNS: 'EDNS: SMTP hostname could not be resolved', EAUTH: 'EAUTH: SMTP authentication rejected',
     ECONNECTION: 'ECONNECTION: SMTP connection failed', ETIMEDOUT: 'ETIMEDOUT: SMTP connection timed out',
     EENVELOPE: 'EENVELOPE: sender or recipient rejected', EMESSAGE: 'EMESSAGE: message rejected',
@@ -49,8 +74,14 @@ export function mailError(error) {
 }
 
 export async function verifySmtp() {
-  const transport = mailTransport();
-  try { await transport.verify(); return { ok: true, message: 'SMTP connection and authentication succeeded. No email was sent.' }; }
+  requireSmtpReady({ recheck: true });
+  const previousFailure = authenticationFailure;
+  const transport = createMailTransport(false);
+  try {
+    await transport.verify();
+    if (authenticationFailure === previousFailure) authenticationFailure = null;
+    return { ok: true, message: 'SMTP connection and authentication succeeded. No email was sent.' };
+  }
   catch (error) { recordSmtpFailure(error); throw Object.assign(new Error(mailError(error)), { status: 503 }); }
   finally { transport.close(); }
 }
