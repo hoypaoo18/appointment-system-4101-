@@ -78,11 +78,12 @@ test('Admin connection test can resume delivery early when previously rejected c
   await fixture({authFailure:535},async f=>{
     await f.store.tick();
     assert.equal(smtpRetryState().reason,'credentials');
-    assert.equal(Date.parse(smtpRetryState().retryAfter)-Date.now(),30*60_000);
+    assert.equal(Date.parse(smtpRetryState().retryAfter)-Date.now(),5*60_000);
     await assert.rejects(verifySmtp(),e=>e.code==='SMTP_AUTH_PAUSED');
     f.advance(60_000);
     await assert.rejects(verifySmtp(),/SMTP authentication rejected/);
     assert.equal(smtpRetryState().reason,'credentials');
+    assert.equal(Date.parse(smtpRetryState().retryAfter)-Date.now(),10*60_000);
     f.recover();
     f.advance(60_000);
     assert.equal((await verifySmtp()).ok,true);

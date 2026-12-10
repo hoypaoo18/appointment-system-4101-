@@ -7,6 +7,7 @@ import { auditStore } from './audit.mjs';
 import { parseDatabaseJson } from './db-json.mjs';
 import { isProduction, validateProductionConfig } from './config.mjs';
 import { notificationStore } from './notifications.mjs';
+import { smtpCoordinator } from './smtp-coordinator.mjs';
 import { schedulingStore } from './scheduling.mjs';
 import { businessDate, canApproveAppointment, canCompleteAppointment, canMarkNoShow, isClosedAppointment, requiresAppointmentApproval, slotAvailability } from '../shared/appointment-rules.mjs';
 import { creationRequest } from './creation-request.mjs';
@@ -72,7 +73,7 @@ export async function openDatabase(options = {}) {
     });
     const audit = auditStore(query);
     const accounts = accountStore(query, transaction, audit);
-    const notifications = notificationStore(query, transaction, audit);
+    const notifications = notificationStore(query, transaction, audit, smtpCoordinator(pool, query));
     const scheduling = schedulingStore(query, transaction, audit);
     if (initialize) await accounts.seed(isProduction() ? [] : JSON.parse(readFileSync(new URL('./seed.json', import.meta.url), 'utf8')).INITIAL_USERS);
     if (initialize) await transaction(async () => {
@@ -106,8 +107,10 @@ export async function openDatabase(options = {}) {
     }
     if (initialize) await query('INSERT IGNORE INTO migrations VALUES (10)');
     if (!initialize && (await query('SELECT version FROM migrations WHERE version IN (1,2,3,4,5,6,7,8,9,10)')).length !== 10) throw new Error('Run db:deploy before starting production');
-    const notificationTimer=setInterval(()=>void notifications.tick().catch(()=>console.error('Notification worker failed; will retry')),Math.max(1000,Number(process.env.NOTIFICATION_INTERVAL_MS)||10000));
-    notificationTimer.unref();
+    const notificationTimer = options.notificationTimer !== false && process.env.NOTIFICATION_MODE !== 'cron'
+      ? setInterval(() => void notifications.tick().catch(() => console.error('Notification worker failed; will retry')), Math.max(1000, Number(process.env.NOTIFICATION_INTERVAL_MS) || 10000))
+      : null;
+    notificationTimer?.unref();
     const get = async id => {
       const row = await db.prepare('SELECT data FROM appointments WHERE id = ?').get(id);
       if (!row) fail('Appointment not found', 404);

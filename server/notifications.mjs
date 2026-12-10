@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { smtpStatus, mailTransport, mailError, smtpRetryState, recordSmtpFailure, recordSmtpSuccess, allowedEmailRecipients } from './mail.mjs';
+import { smtpStatus, mailTransport, mailError, smtpRetryState, recordSmtpFailure, recordSmtpSuccess, allowedEmailRecipients, verifySmtp } from './mail.mjs';
 import { parseDatabaseJson } from './db-json.mjs';
 import { businessDate } from '../shared/appointment-rules.mjs';
 import { renderAppointmentEmail, snapshotAppointmentEmail } from './appointment-email.mjs';
 export const notificationDefaults = { confirmations:true, rescheduling:true, cancellations:true, reminders:false, conflicts:true };
 export const emailConfigured = () => smtpStatus().configured;
-export function notificationStore(query, transaction, audit = { record: async () => {} }) {
+export function notificationStore(query, transaction, audit = { record: async () => {} }, smtp = { run: task => task(), status: smtpRetryState }) {
   let ticking=false;
   let transport=null;
   const closeTransport=()=>{transport?.close();transport=null;};
@@ -110,6 +110,7 @@ export function notificationStore(query, transaction, audit = { record: async ()
   }
   return {
     preferences,list,event,close:closeTransport,
+    testConnection: () => smtp.run(verifySmtp, { failIfBusy: true }),
     async deliveries(params = new URLSearchParams()) {
       const page=Math.max(1,Math.min(100000,Math.floor(Number(params.get('page')))||1));
       const status=params.get('status')||'';
@@ -117,7 +118,7 @@ export function notificationStore(query, transaction, audit = { record: async ()
       const where=status?' WHERE o.status=?':'',args=status?[status]:[];
       const entries=await query('SELECT o.*,n.occurred_at,n.data FROM notification_outbox o JOIN notifications n ON n.id=o.id'+where+' ORDER BY n.occurred_at DESC,o.id DESC LIMIT 25 OFFSET '+((page-1)*25),args);
       const count=await query('SELECT COUNT(*) AS count FROM notification_outbox o'+where,args);
-      return {smtp:{...smtpStatus(),...smtpRetryState()},deliveryPolicy:{testRecipientsOnly:allowedEmailRecipients().length>0},page,total:Number(count[0].count),entries:entries.map(({data,...row})=>({...row,title:parseDatabaseJson(data).title,retryable:row.status==='failed'&&row.attempts>=5*(row.retry_count+1)}))};
+      return {smtp:{...smtpStatus(),...await smtp.status()},deliveryPolicy:{testRecipientsOnly:allowedEmailRecipients().length>0},page,total:Number(count[0].count),entries:entries.map(({data,...row})=>({...row,title:parseDatabaseJson(data).title,retryable:row.status==='failed'&&row.attempts>=5*(row.retry_count+1)}))};
     },
     async retry(id,user,meta={}) {
       if(user?.role!=='admin')throw Object.assign(new Error('Only administrators can retry email delivery'),{status:403});
@@ -136,6 +137,12 @@ export function notificationStore(query, transaction, audit = { record: async ()
       await query('INSERT INTO notification_preferences VALUES (?,?) ON DUPLICATE KEY UPDATE data=VALUES(data)',[user.id,JSON.stringify(data)]);return data;
     },
     async read(userId,id){await query('UPDATE notifications n JOIN users u ON u.id=n.user_id JOIN appointments a ON a.id=n.appointment_id SET n.read_at=COALESCE(n.read_at,?) WHERE n.user_id=? AND '+assignmentScope+(id?' AND n.id=?':''),[new Date().toISOString(),userId,...(id?[id]:[])]);return list(userId);},
-    async tick(){if(ticking)return;ticking=true;try{await reminders();await flush();}finally{ticking=false;}}
+    async tick(){
+      if(ticking)return false;
+      ticking=true;
+      try {
+        return await smtp.run(async () => { await reminders(); await flush(); return true; });
+      } finally { ticking=false; }
+    },
   };
 }

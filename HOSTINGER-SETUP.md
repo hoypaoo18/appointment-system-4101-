@@ -4,11 +4,28 @@
 
 The application now enforces 8 AM–6 PM appointments in Asia/Manila and rejects new bookings/reschedules in the past. Schedule conflicts are checked against current saved data and checked again inside the database transaction. Editing submits the original record version; cancellation reasons are optional. Combined filters, separate executive calendar lanes, accessible keyboard dialogs, and persistent notification preferences are implemented.
 
-The database setup adds notification preferences, notifications, and an email outbox through non-destructive table creation. Existing accounts, appointments, and history are retained. The running Node server scans for reminders automatically; no separate cron job is required.
+The database setup adds notification preferences, notifications, and an email outbox through non-destructive table creation. Existing accounts, appointments, and history are retained. Use the scheduled processor below on Hostinger managed Web and Cloud plans.
 
 For external email delivery, configure `SMTP_HOST`, `SMTP_PORT` (normally 587), `SMTP_USER`, `SMTP_PASSWORD`, and `SMTP_FROM`. Use `SMTP_SECURE=true` for port 465. Remote SMTP connections require TLS. Leave SMTP settings blank to use in-app notifications without external email. `REMINDER_MINUTES` defaults to 60. Failed SMTP messages remain in the outbox and retry with backoff, up to five attempts.
 
 Local SQA verifies SMTP delivery using a localhost capture server. Real external inbox delivery and the live Hostinger deployment require separate verification with the hosting configuration.
+
+## Gmail SMTP and scheduled email delivery
+
+1. In the website's hPanel **Environment variables**, set `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=587`, `SMTP_SECURE=false`, `SMTP_USER=executiveappointmentsystem@gmail.com`, and `SMTP_FROM=Meridian <executiveappointmentsystem@gmail.com>`. Set `SMTP_PASSWORD` privately to a Google App Password from that sender account and set `REMINDER_MINUTES=60`. Apply the changes. The server requires STARTTLS on port 587. Web and Cloud plans block outbound port 25.
+2. After deploying the release and letting the web app start, use **Advanced → Cron Jobs** in hPanel to run `server/run-notifications.mjs` every minute. Use the Node 22 or 24 binary for the deployed app. Use the website's actual absolute paths. Cron requires its own environment file argument. Add `NOTIFICATION_MODE=cron` to the web app's environment after confirming that the scheduled job runs, then apply the change. Use the same environment and database for the job and the web app.
+
+   ```text
+   /opt/alt/alt-nodejs22/root/bin/node --env-file=/home/ACCOUNT/domains/DOMAIN/hbuilds/config/.env /home/ACCOUNT/domains/DOMAIN/hbuilds/current/nodejs/server/run-notifications.mjs
+   ```
+
+3. In **Admin → Email Delivery**, use **Test SMTP connection**. The test checks authentication. For end-to-end QA, set `SMTP_ALLOWED_RECIPIENTS` to approved test inboxes, exercise the appointment events, and confirm the messages arrive. Clear the allowlist only when ready for wider delivery. Review the existing queue and verify staff mailboxes before releasing it.
+
+The scheduled processor scans for due reminders and handles up to 20 eligible outbox entries per run. The web app creates the SMTP recovery table on startup. The worker and Admin connection test share a database lock and preserve the retry window across process restarts. Repeated runs reuse the existing per-recipient event key, and deliveries with uncertain SMTP acceptance stay held for review. Reminders require an eligible booking and the recipient's **Reminders** preference.
+
+- [Hostinger Node.js cron setup](https://www.hostinger.com/support/how-to-run-cron-jobs-for-node-js-websites-at-hostinger/)
+- [Hostinger environment variables](https://www.hostinger.com/support/how-to-edit-or-add-environment-variables-after-deployment/)
+- [Google App Passwords](https://support.google.com/accounts/answer/185833?hl=en)
 
 ## What was fixed
 

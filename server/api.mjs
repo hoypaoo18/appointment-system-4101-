@@ -1,5 +1,4 @@
 import { isProduction, clientVerificationRequired } from './config.mjs';
-import { verifySmtp } from './mail.mjs';
 import { emailConfigured } from './notifications.mjs';
 import { deliverVerification, verificationOrigin, deliverPasswordReset } from './verification-mail.mjs';
 export function apiHandler(database, { environment = process.env.APP_ENV } = {}) {
@@ -123,7 +122,7 @@ export function apiHandler(database, { environment = process.env.APP_ENV } = {})
         if(req.method==='POST'&&path==='/api/admin/email-delivery/test'){
           limitPublic('smtp-test:'+user.id,3);
           await readBody();
-          return send(200,await verifySmtp());
+          return send(200,await database.notifications.testConnection());
         }
         const retry=path.match(/^\/api\/admin\/email-delivery\/([^/]+)\/retry$/);
         if(req.method==='POST'&&retry){await readBody();return send(200,await database.notifications.retry(retry[1],user,meta));}

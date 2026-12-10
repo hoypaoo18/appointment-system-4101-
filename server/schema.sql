@@ -109,3 +109,7 @@ CREATE TABLE IF NOT EXISTS notification_outbox (
   FOREIGN KEY (id) REFERENCES notifications(id) ON DELETE CASCADE,
   INDEX outbox_pending (status,next_attempt)
 ) ENGINE=InnoDB;
+CREATE TABLE IF NOT EXISTS smtp_delivery_state (
+  id TINYINT UNSIGNED PRIMARY KEY,
+  recovery LONGTEXT NOT NULL CHECK(JSON_VALID(recovery))
+) ENGINE=InnoDB;

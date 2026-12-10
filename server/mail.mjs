@@ -3,8 +3,11 @@ import nodemailer from 'nodemailer';
 const minute = 60_000;
 let authenticationFailure = null;
 const temporaryAuthError = error => error.responseCode >= 400 && error.responseCode < 500;
-export function smtpRetryState() {
-  const failure = authenticationFailure;
+export const smtpRecoverySnapshot = () => authenticationFailure;
+export function restoreSmtpRecovery(failure) {
+  authenticationFailure = failure;
+}
+export function smtpRetryState(failure = authenticationFailure) {
   if (!failure || failure.retryAt <= Date.now()) return { retryAfter: null };
   return { retryAfter: new Date(failure.retryAt).toISOString(), reason: failure.reason };
 }
@@ -12,10 +15,11 @@ export const allowedEmailRecipients = () => (process.env.SMTP_ALLOWED_RECIPIENTS
 export function recordSmtpFailure(error) {
   if (error?.code !== 'EAUTH') return;
   const now = Date.now();
-  const temporary = temporaryAuthError(error);
-  const streak = temporary && authenticationFailure?.reason === 'temporary' ? authenticationFailure.streak + 1 : 1;
-  const delay = temporary ? Math.min(30, 2 ** (streak - 1)) * minute : 30 * minute;
-  authenticationFailure = { reason: temporary ? 'temporary' : 'credentials', streak, retryAt: now + delay, failedAt: now };
+  const reason = temporaryAuthError(error) ? 'temporary' : 'credentials';
+  const streak = authenticationFailure?.reason === reason ? Math.min(6, authenticationFailure.streak + 1) : 1;
+  const initialDelay = reason === 'temporary' ? 1 : 5;
+  const delay = Math.min(30, initialDelay * 2 ** (streak - 1)) * minute;
+  authenticationFailure = { reason, streak, retryAt: now + delay, failedAt: now };
 }
 
 export function recordSmtpSuccess() {
