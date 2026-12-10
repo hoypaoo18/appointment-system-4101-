@@ -1,6 +1,7 @@
 import { isProduction, clientVerificationRequired } from './config.mjs';
 import { emailConfigured } from './notifications.mjs';
 import { deliverVerification, verificationOrigin, deliverPasswordReset } from './verification-mail.mjs';
+import { allowedEmailRecipients, mailError } from './mail.mjs';
 export function apiHandler(database, { environment = process.env.APP_ENV } = {}) {
   const attempts = new Map();
   const publicAttempts = new Map();
@@ -47,18 +48,37 @@ export function apiHandler(database, { environment = process.env.APP_ENV } = {})
         }
         if (!emailConfigured()) return send(503, { error:'Password reset email is unavailable right now. Contact the appointment office for help.' });
         const origin = verificationOrigin(req);
-        // Keep the public response the same regardless of account eligibility or mail outcome.
-        send(202, { message:'If an eligible client account uses this email, you will receive a reset link. Check your inbox and spam folder.' });
+        const address = email.trim().toLowerCase();
+        // Keep the response identical for unknown, ineligible and address-limited accounts.
+        send(202, { message:'If an eligible account uses this email, you will receive a reset link. Check your inbox and spam folder.' });
+        const recipients = allowedEmailRecipients();
+        if (recipients.length && !recipients.includes(address)) return;
         void (async () => {
-          const result = await database.accounts.issuePasswordReset(email.trim().toLowerCase());
-          if (result) await deliverPasswordReset(result.email, result.token, origin);
+          try { limitPublic(`forgot-password-address:${address}`, 3); }
+          catch (error) { if (error.status === 429) return; throw error; }
+          const result = await database.accounts.issuePasswordReset(address);
+          if (!result) return;
+          // The database may match a spelling variant under its email collation.
+          if (recipients.length && !recipients.includes(result.email.toLowerCase())) {
+            await database.accounts.discardUndeliveredPasswordReset(result.token);
+            return;
+          }
+          try {
+            await deliverPasswordReset(result.email, result.token, origin);
+          } catch (error) {
+            // Keep the link if the server may have accepted DATA before the connection failed.
+            const rejected = error.responseCode >= 400 && error.responseCode < 600;
+            const failedBeforeData = error.command !== 'DATA' && ['SMTP_AUTH_PAUSED','SMTP_CONFIG','EAUTH','EDNS','ECONNECTION','EENVELOPE'].includes(error.code);
+            if (rejected || failedBeforeData) await database.accounts.discardUndeliveredPasswordReset(result.token);
+            await database.audit.record({ ...meta, action:'auth.password_reset_delivery_failed', outcome:'failure', entityType:'user', entityId:result.userId, details:{ error:mailError(error) } });
+          }
         })().catch(() => console.error('Unable to process a password reset email'));
         return;
       }
       if (req.method === 'POST' && path === '/api/auth/reset-password') {
         limitPublic(`reset-password:${meta.ip}`, 15);
         const { token, password } = await readBody();
-        await database.accounts.resetClientPassword(token, password, meta);
+        await database.accounts.resetPassword(token, password, meta);
         return send(200, { message:'Password updated. Sign in with your new password.' });
       }
       if (req.method === 'POST' && ['/api/auth/register', '/api/auth/resend-verification', '/api/auth/verify-email'].includes(path)) {

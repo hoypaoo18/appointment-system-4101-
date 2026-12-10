@@ -149,7 +149,7 @@ Email verification remains optional. To require it, set `REQUIRE_CLIENT_EMAIL_VE
 
 Appointment emails include a Meridian logo and concise HTML/plain-text templates. Run `npm.cmd run preview:emails` for offline samples; see [email template documentation](docs/EMAIL-TEMPLATES.md). Existing SMTP configuration is unchanged.
 
-Clients can select **Forgot password?** on the sign-in page and request a one-time email link that expires after 30 minutes. A successful reset ends their existing sessions. The flow uses the configured SMTP sender and works whether or not registration requires email verification. Staff recovery remains with the appointment office. For local SMTP testing, open the emailed link on the computer running the app. Hosted links use the production `PUBLIC_ORIGIN`.
+Active registered users can select **Forgot password?** on the sign-in page and request a one-time email link that expires after 30 minutes. Admin, Executive, Assistant and Client accounts use the same flow. Secretary accounts use the Assistant role. A successful reset ends existing sessions. Seeded demo accounts are excluded from email recovery. The flow uses the configured SMTP sender and works whether or not registration requires email verification. Local links use the application's loopback address and port. Hosted links use the public HTTPS `PUBLIC_ORIGIN`, with no trailing slash. An app restart preserves unused links as long as the app still uses the same MySQL database. When `SMTP_ALLOWED_RECIPIENTS` is set, password reset delivery is limited to those test inboxes.
 
 ## Build and checks
 

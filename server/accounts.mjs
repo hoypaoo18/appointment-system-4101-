@@ -87,7 +87,7 @@ export function accountStore(query, transaction, audit) {
       return transaction(async () => {
         const now = Date.now();
         await query('DELETE FROM password_reset_tokens WHERE expires_at<=?', [now]);
-        const [account] = await query("SELECT u.id,u.email,u.password_hash FROM users u JOIN client_profiles c ON c.user_id=u.id WHERE u.email=? AND u.role='client' AND u.active=1 AND u.is_demo=0", [email]);
+        const [account] = await query('SELECT id,email,password_hash FROM users WHERE email=? AND active=1 AND is_demo=0', [email]);
         if (!account) return null;
         const fingerprint = tokenHash(account.password_hash);
         const [existing] = await query('SELECT expires_at,password_fingerprint FROM password_reset_tokens WHERE user_id=?', [account.id]);
@@ -96,20 +96,24 @@ export function accountStore(query, transaction, audit) {
         await query('DELETE FROM password_reset_tokens WHERE user_id=?', [account.id]);
         await query('INSERT INTO password_reset_tokens (token_hash,user_id,password_fingerprint,expires_at) VALUES (?,?,?,?)',
           [tokenHash(token), account.id, fingerprint, now + PASSWORD_RESET_MINUTES * 60000]);
-        return { email:account.email, token };
+        return { userId:account.id, email:account.email, token };
       });
     },
-    async resetClientPassword(token, password, meta = {}) {
+    async discardUndeliveredPasswordReset(token) {
+      // A delayed failure can invalidate only its own link, never a more recent one.
+      await query('DELETE FROM password_reset_tokens WHERE token_hash=?', [tokenHash(token)]);
+    },
+    async resetPassword(token, password, meta = {}) {
       const invalidLink = 'This reset link is invalid or expired. Request a new link.';
       if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) fail(invalidLink);
       if (typeof password !== 'string' || password.length < 12 || password.length > 1024 || password === DEMO_PASSWORD) fail('Choose a unique password of 12–1024 characters.');
       await transaction(async () => {
-        const [account] = await query("SELECT u.id,u.password_hash,r.password_fingerprint FROM password_reset_tokens r JOIN users u ON u.id=r.user_id WHERE r.token_hash=? AND r.expires_at>? AND u.role='client' AND u.active=1 AND u.is_demo=0", [tokenHash(token), Date.now()]);
+        const [account] = await query('SELECT u.id,u.password_hash,r.password_fingerprint FROM password_reset_tokens r JOIN users u ON u.id=r.user_id WHERE r.token_hash=? AND r.expires_at>? AND u.active=1 AND u.is_demo=0', [tokenHash(token), Date.now()]);
         if (!account || tokenHash(account.password_hash) !== account.password_fingerprint) fail(invalidLink);
         await query('UPDATE users SET password_hash = ? WHERE id = ?', [await hashPassword(password), account.id]);
         await query('DELETE FROM password_reset_tokens WHERE user_id=?', [account.id]);
         await query('DELETE FROM sessions WHERE user_id = ?', [account.id]);
-        await audit.record({ ...meta, actorName:'Client password recovery', action:'user.password_reset', entityType:'user', entityId:account.id });
+        await audit.record({ ...meta, actorName:'Password recovery', action:'user.password_reset', entityType:'user', entityId:account.id });
       });
     },
     async seed(users) {

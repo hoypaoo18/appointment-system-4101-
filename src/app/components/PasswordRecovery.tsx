@@ -61,7 +61,7 @@ export function PasswordRecovery({ token, initialEmail, onClose }: {
         <h2 className="text-lg font-semibold">{title}</h2>
       </div>
       <p className="text-sm text-slate-600 mt-3">
-        {token ? 'Use at least 12 characters. You’ll need to sign in again after resetting your password.' : 'Enter your registered client email to request a reset link. Staff accounts can contact the appointment office.'}
+        {token ? 'Use at least 12 characters. You’ll need to sign in again after resetting your password.' : 'Enter your registered email address to request a password reset link.'}
       </p>
       {message ? <p role="status" className="text-sm text-emerald-800 mt-4">{message}</p> :
         <form id="password-recovery-form" className="space-y-4 mt-4" onSubmit={submit}>
@@ -80,7 +80,7 @@ export function PasswordRecovery({ token, initialEmail, onClose }: {
                 </div>
               </div>
             ))}
-          </> : <label className="block text-sm">Client email<input required disabled={busy} type="email" autoComplete="email" maxLength={255} className={field} value={email} onChange={e => setEmail(e.target.value)} /></label>}
+          </> : <label className="block text-sm">Email address<input required disabled={busy} type="email" autoComplete="email" maxLength={255} className={field} value={email} onChange={e => setEmail(e.target.value)} /></label>}
           {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
         </form>}
       <div className="flex flex-wrap justify-end gap-3 mt-5">

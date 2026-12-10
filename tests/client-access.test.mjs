@@ -5,6 +5,7 @@ import net from 'node:net';
 import { apiHandler } from '../server/api.mjs';
 import { deliverVerification, verificationOrigin } from '../server/verification-mail.mjs';
 import { accountStore } from '../server/accounts.mjs';
+import { validateProductionConfig } from '../server/config.mjs';
 
 async function environment(values, fn) {
   const original = Object.fromEntries(Object.keys(values).map(key => [key,process.env[key]]));
@@ -29,6 +30,32 @@ test('Public registration cannot submit staff authority and rejects invalid deta
     await assert.rejects(store.registerClient({...valid,...changes}),error=>error.status===400);
   }
   assert.equal(databaseCalls,0);
+});
+
+test('Password reset request limits use normalized email addresses and keep the public response generic', async () => {
+  const lookups = [];
+  const database = {
+    accounts: { issuePasswordReset: async email => { lookups.push(email); return null; } },
+    audit: { record: async () => {} },
+  };
+  const env = {
+    SMTP_HOST: '127.0.0.1', SMTP_FROM: 'office@example.test', SMTP_PORT: '587',
+    SMTP_USER: undefined, SMTP_PASSWORD: undefined, SMTP_SECURE: 'false', SMTP_ALLOWED_RECIPIENTS: undefined,
+  };
+  await environment(env, () => withApi(database, async (_base, post) => {
+    const address = 'admin@example.test';
+    const requests = [address, ' ADMIN@EXAMPLE.TEST ', address, address, 'someone@example.test'];
+    let responseMessage;
+    for (const email of requests) {
+      const response = await post('/api/auth/forgot-password', { email });
+      assert.equal(response.status, 202);
+      const result = await response.json();
+      responseMessage ??= result;
+      assert.deepEqual(result, responseMessage);
+    }
+    assert.deepEqual(lookups, [address, address, address, 'someone@example.test']);
+    assert.equal((await post('/api/auth/forgot-password', { email: address })).status, 429);
+  }));
 });
 
 test('Registration rejects malformed email addresses and normalizes valid ones before lookup', async () => {
@@ -120,6 +147,28 @@ test('Production registration requires SMTP when verification is enabled and nev
   await environment({NODE_ENV:'development'},async()=>{
     assert.throws(()=>verificationOrigin({headers:{host:'attacker.example.test'},socket:{}}),/configured application address/);
     assert.equal(verificationOrigin({headers:{host:'127.0.0.1:5173'},socket:{}}),'http://127.0.0.1:5173');
+  });
+});
+
+test('Production account email links require a public HTTPS origin and ignore proxy headers', async () => {
+  const env = { NODE_ENV:'production', APP_ENV:'production', DB_HOST:'127.0.0.1', DB_USER:'qa', DB_PASSWORD:'fixture', DB_NAME:'qa' };
+  const request = { headers:{ host:'localhost:3000', 'x-forwarded-host':'wrong.example.test' }, socket:{} };
+  const publicOrigin = 'https://appointments.example.test';
+  await environment({ ...env, PUBLIC_ORIGIN:publicOrigin }, async () => {
+    assert.doesNotThrow(validateProductionConfig);
+    assert.equal(verificationOrigin(request),publicOrigin);
+  });
+  for (const origin of [undefined,'http://appointments.example.test','https://appointments.example.test/',
+    'https://localhost','https://localhost.','https://dev.localhost','https://127.0.0.1','https://127.2.3.4',
+    'https://0.0.0.0','https://[::1]','https://[::ffff:7f00:1]']) {
+    await environment({ ...env, PUBLIC_ORIGIN:origin }, async () => {
+      assert.throws(validateProductionConfig,/PUBLIC_ORIGIN/);
+      assert.throws(()=>verificationOrigin(request),/PUBLIC_ORIGIN/);
+    });
+  }
+  await environment({ NODE_ENV:'development',PUBLIC_ORIGIN:publicOrigin }, async () => {
+    assert.equal(verificationOrigin({headers:{host:'localhost:5173'},socket:{}}),'http://localhost:5173');
+    assert.equal(verificationOrigin({headers:{host:'127.0.0.1:5174'},socket:{}}),'http://127.0.0.1:5174');
   });
 });
 

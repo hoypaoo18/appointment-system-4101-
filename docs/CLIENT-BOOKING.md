@@ -95,7 +95,7 @@ requires permission to create/drop its QA database and an installed Chrome, and
 never opens the original database. `npm.cmd run test:priority` checks the staff
 booking workflows. Evidence is saved under ignored `qa/evidence-*/` folders.
 
-Clients can request a password reset from the sign-in page using their registered email. The one-time link expires after 30 minutes, and completing the reset ends existing sessions. SMTP must be configured. Staff accounts use the appointment office for recovery.
+Clients and staff can request a password reset from the sign-in page using their registered email. The one-time link expires after 30 minutes, and completing the reset ends existing sessions. SMTP must be configured. Recovery is available to active accounts with real mailboxes.
 
 Third-party calendar sync and guest bookings are outside
 this feature. Do not share staff credentials with clients.

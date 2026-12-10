@@ -104,7 +104,7 @@ describe('Appointment System Excel regression', () => {
     cy.get('[role=dialog]').should('be.visible').find('input[type=email]').clear().type(clientEmail);
     cy.get('[role=dialog]').contains('button', 'Send reset link').click();
     cy.wait('@forgotRequest').its('response.statusCode').should('eq', 202);
-    cy.get('[role=dialog] [role=status]').should('contain', 'If an eligible client account uses this email, you will receive a reset link.');
+    cy.get('[role=dialog] [role=status]').should('contain', 'If an eligible account uses this email, you will receive a reset link.');
     waitForMail(m => m.to.includes(`<${clientEmail}>`) && m.raw.includes('Subject: Reset your Meridian password')).then(mail => {
       const decoded = decodeMail(mail.raw);
       expect(decoded).to.match(/\/#reset=[a-f0-9]{64}/);

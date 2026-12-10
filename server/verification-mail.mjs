@@ -1,5 +1,5 @@
 import { mailTransport } from './mail.mjs';
-import { isProduction } from './config.mjs';
+import { isProduction, productionOrigin } from './config.mjs';
 import { emailConfigured } from './notifications.mjs';
 import { PASSWORD_RESET_MINUTES } from './accounts.mjs';
 
@@ -19,7 +19,7 @@ export async function deliverPasswordReset(email, token, origin) {
 }
 
 export function verificationOrigin(req) {
-  if (isProduction()) return process.env.PUBLIC_ORIGIN;
+  if (isProduction()) return productionOrigin();
   // Never build account emails from an arbitrary Host header.
   const origin = req.headers.origin;
   if (origin) {

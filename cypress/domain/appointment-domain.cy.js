@@ -357,7 +357,7 @@ describe('Appointment System hosted regression', () => {
     cy.get('[role=dialog]').should('be.visible').find('input[type=email]').clear().type(runTag.toLowerCase() + '-tc42@example.test');
     cy.get('[role=dialog]').contains('button', 'Send reset link').click();
     cy.wait('@domainForgot').its('response.statusCode').should('eq', 202);
-    cy.get('[role=dialog] [role=status]').should('contain', 'If an eligible client account uses this email, you will receive a reset link.');
+    cy.get('[role=dialog] [role=status]').should('contain', 'you will receive a reset link.');
     cy.get('[role=dialog]').contains('button', 'Back to sign in').click();
   });
   it('TC-43 [partial: Password reset show/hide toggle and invalid/expired link rejection; full reset round-trip verified locally]', () => {
