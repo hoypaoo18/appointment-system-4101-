@@ -101,7 +101,8 @@ try{
   await page.clock.install({time:new Date(date+'T23:59:50+08:00')});await page.goto(baseURL);await page.clock.setSystemTime(new Date(date+'T23:59:50+08:00'));
   await page.getByLabel('Email',{exact:true}).fill(client.email);await page.getByLabel('Password',{exact:true}).fill(client.password);await page.getByRole('button',{name:'Sign In',exact:true}).click();
   await expect(page.locator('[data-metric="today"] .dashboard-stat-value')).toHaveText('1');await expect(page.locator('[data-metric="upcoming"] .dashboard-stat-value')).toHaveText('3');
-  await page.clock.runFor(20000);await expect(page.locator('[data-metric="today"] .dashboard-stat-value')).toHaveText('2');await expect(page.locator('[data-metric="upcoming"] .dashboard-stat-value')).toHaveText('1');
+  // Appointments later today remain upcoming when the Manila calendar date changes.
+  await page.clock.runFor(20000);await expect(page.locator('[data-metric="today"] .dashboard-stat-value')).toHaveText('2');await expect(page.locator('[data-metric="upcoming"] .dashboard-stat-value')).toHaveText('3');
   await expect(page.locator('.dashboard-date')).toContainText(new Date(nextDate+'T00:00:00Z').toLocaleDateString('en-US',{month:'long',day:'numeric',year:'numeric',timeZone:'UTC'}));
   let nav=page.getByRole('navigation',{name:'Main navigation',exact:true});await nav.getByRole('button',{name:'My Appointments',exact:true}).click();await page.getByRole('button',{name:/^Today\s*2$/}).click();await expect(page.locator('main tbody tr')).toHaveCount(2);
   pass('A browser in a different timezone updates dashboard counts, date heading and Today filters across Manila midnight without reloading');
@@ -114,14 +115,16 @@ try{
     await page.setViewportSize({width,height:900});const cell=page.locator('main tbody tr').first().locator('td').first();
     assert.equal(await cell.locator('.appointment-reference').evaluate(button=>getComputedStyle(button).whiteSpace),'nowrap');
     assert.ok(await cell.evaluate(element=>element.parentElement.getBoundingClientRect().height)<150);
-    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth), {
+      message: `The appointment page should fit the ${width}px viewport after resizing`,
+    }).toBeLessThanOrEqual(0);
     if(width===1280||width===320)await page.screenshot({path:fileURLToPath(new URL('appointments-'+width+'.png',output)),fullPage:true});
   }
   await page.setViewportSize({width:1280,height:900});await context.grantPermissions(['clipboard-read','clipboard-write']);
   const reference=page.locator('main .appointment-reference').first(),fullId=await reference.getAttribute('title');assert.ok(fullId.length>30);await reference.click();await expect(page.getByLabel('Full appointment ID',{exact:true})).toHaveValue(fullId);await page.getByRole('button',{name:'Copy full ID',exact:true}).click();assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),fullId);await page.keyboard.press('Escape');
   pass('Full UUIDs stay unchanged, render as compact references at desktop/tablet/mobile sizes, and can be viewed and copied');
   await nav.getByRole('button',{name:'Settings',exact:true}).click();await page.getByLabel('Display Name',{exact:true}).fill('Browser Client');
-  await page.route('**/api/auth/profile',route=>route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'Synthetic profile save failure'})}));await page.getByRole('button',{name:'Save Changes',exact:true}).click();await expect(page.locator('main').getByRole('alert')).toContainText('Synthetic profile save failure');assert.equal((await status(await clients.get('/api/auth/me'),200)).user.name,'Updated Client');
+  await page.route('**/api/auth/profile',route=>route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'Synthetic profile save failure'})}));await page.getByRole('button',{name:'Save Changes',exact:true}).click();await expect(page.locator('main').getByRole('alert')).toContainText('Your draft was not confirmed; review it before saving again.');assert.equal((await status(await clients.get('/api/auth/me'),200)).user.name,'Updated Client');
   await page.unroute('**/api/auth/profile');await page.getByRole('button',{name:'Save Changes',exact:true}).click();await expect(page.getByText('Profile saved',{exact:true})).toBeVisible();await expect(nav.locator('button',{hasText:'Settings'})).toBeVisible();assert.equal((await status(await clients.get('/api/auth/me'),200)).user.name,'Browser Client');
   await page.getByLabel('Display Name',{exact:true}).fill('Unsaved local edit');
   let failures=0;await page.route('**/api/state',route=>{failures++;return route.fulfill({status:503,contentType:'application/json',body:'{"error":"Synthetic outage"}'});});await page.waitForTimeout(3500);

@@ -187,7 +187,7 @@ try {
   await page.unroute('**/api/availability');
   await page.route('**/api/availability', route => route.abort('failed'), { times: 1 });
   await page.getByRole('button', { name: 'Select 2:00 PM', exact: true }).click();
-  await expect(page.getByRole('alert').filter({ hasText: 'Unable to check current availability' })).toBeVisible();
+  await expect(page.getByRole('alert').filter({ hasText: 'Unable to reach the server or read its response' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Continue to Review', exact: true })).toBeDisabled();
   await page.getByRole('button', { name: 'Retry availability check', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Continue to Review', exact: true })).toBeEnabled();

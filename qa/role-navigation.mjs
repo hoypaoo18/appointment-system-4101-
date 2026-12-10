@@ -42,7 +42,8 @@ try{
     const api=roleApis[account.role],isAdmin=account.role==='admin';
     await status(await api.get('/api/audit-logs'),isAdmin?200:403);
     await status(await api.put('/api/users/'+clientId+'/active',{data:{active:'invalid'}}),isAdmin?400:403);
-    await status(await api.put('/api/executive-schedules/exec-2',{data:(await status(await api.get('/api/executive-schedules'))).schedules.find(row=>row.id==='exec-2')?.policy||structuredClone(scheduleDefaults)}),isAdmin?200:403);
+    const {schedules}=await status(await api.get('/api/executive-schedules'),200);
+    await status(await api.put('/api/executive-schedules/exec-2',{data:schedules.find(row=>row.id==='exec-2')?.policy||structuredClone(scheduleDefaults)}),isAdmin?200:403);
     if(['admin','executive'].includes(account.role))await status(await api.post('/api/appointments',{data:input('exec-3','Forbidden creation')}),403);
     if(['client','assistant'].includes(account.role))await status(await api.post(`/api/appointments/${own.id}/approve`,{data:{updatedAt:own.updatedAt}}),403);
     if(account.role==='client')await status(await api.post(`/api/appointments/${own.id}/complete`,{data:{updatedAt:own.updatedAt}}),403);
